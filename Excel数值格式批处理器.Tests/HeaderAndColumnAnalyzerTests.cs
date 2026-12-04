@@ -809,6 +809,22 @@ public sealed class HeaderAndColumnAnalyzerTests
     }
 
     [Fact]
+    public void 编制人姓名元信息行不得压过下方客户代码表头()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>编制人</v></c><c r="B1" t="str"><v>张三</v></c></row>
+            <row r="2"><c r="A2" t="str"><v>客户代码</v></c><c r="B2" t="str"><v>名称</v></c><c r="C2" t="str"><v>金额</v></c></row>
+            <row r="3"><c r="A3"><v>1001</v></c><c r="B3" t="str"><v>公开客户</v></c><c r="C3"><v>1000</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((2, 2), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Contains(1, analysis.ExcludedColumns);
+        Assert.DoesNotContain(3, analysis.ExcludedColumns);
+    }
+
+    [Fact]
     public void 两段表首段独立字段列名行应识别为真实表头()
     {
         var worksheet = Worksheet("""

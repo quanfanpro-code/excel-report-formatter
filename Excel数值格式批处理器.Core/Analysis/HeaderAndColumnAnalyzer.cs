@@ -22,10 +22,19 @@ public sealed class HeaderAndColumnAnalyzer
     // 表前元信息词只在“整个标签格”或“冒号前标签”完全匹配时才生效，避免“会计期间”被“期间”误伤。
     private static readonly string[] PreHeaderInfoLabels =
     [
-        "编制单位", "编制人", "公司名称", "日期", "截止日期", "报表日期", "币种", "货币单位",
-        "金额单位", "单位", "期间", "制表", "报送日期", "填表人", "审核人",
-        "制表日期", "编制日期", "填报日期", "报出日期"
+        "编制单位", "编制人", "制表单位", "制表人", "复核人", "公司名称", "日期", "截止日期",
+        "报表日期", "币种", "货币单位", "金额单位", "计量单位", "单位", "期间", "制表",
+        "报送日期", "填表人", "审核人", "制表日期", "编制日期", "填报日期", "报出日期"
     ];
+
+    // 强表前专属标签右侧紧邻的普通人名、单位名也认作元信息值，不再要求日期、公司后缀或币种单位；
+    // 单独的“日期”“单位”“期间”是多义词，仍走具体值判定，保证“日期｜单位｜数量｜完成值”被识别为真实表头。
+    private static readonly FrozenSet<string> StrongPreHeaderInfoLabels = new[]
+    {
+        "编制人", "制表人", "复核人", "审核人", "编制单位", "制表单位", "公司名称",
+        "编制日期", "制表日期", "填报日期", "报出日期", "截止日期", "报表日期",
+        "币种", "货币单位", "金额单位", "计量单位"
+    }.ToFrozenSet(StringComparer.Ordinal);
 
     // 行内有这些业务数据列名时，绝不是表前说明行，例如“本币金额：人民币”“主营业务收入”。
     private static readonly string[] PreHeaderBusinessKeywords =
@@ -393,13 +402,40 @@ public sealed class HeaderAndColumnAnalyzer
             }
 
             var value = ordered[index + 1];
-            if (value.Column == cell.LastColumn + 1 && IsConcretePreHeaderValue(value))
+            if (value.Column != cell.LastColumn + 1)
+            {
+                continue;
+            }
+
+            if (StrongPreHeaderInfoLabels.Contains(text)
+                ? IsStrongPreHeaderValue(value)
+                : IsConcretePreHeaderValue(value))
             {
                 return true;
             }
         }
 
         return false;
+    }
+
+    // 强表前标签右侧的普通人名、单位名也合法，只要非空且本身不是明确的表头列名。
+    private static bool IsStrongPreHeaderValue(SheetCell cell)
+    {
+        if (cell.Number is not null)
+        {
+            return !IsHeaderYear(cell);
+        }
+
+        if (cell.Text is null)
+        {
+            return false;
+        }
+
+        var text = cell.Text.Trim();
+        return text.Length > 0
+            && text.IndexOfAny(['：', ':']) < 0
+            && !PreHeaderInfoLabels.Contains(text, StringComparer.Ordinal)
+            && !StrongHeaderLabels.Contains(text);
     }
 
     private static bool IsConcretePreHeaderValue(SheetCell cell)

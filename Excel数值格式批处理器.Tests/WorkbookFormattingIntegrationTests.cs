@@ -1739,6 +1739,34 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
     }
 
     [Fact]
+    public void 编制人姓名元信息行下方客户代码保持整数()
+    {
+        var source = MakeWorkbook(fileName: "preheader_compiler_name.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            Write(archive, NarrowSheet, Document("worksheet", """
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>编制人</v></c><c r="B1" t="str"><v>张三</v></c></row>
+                  <row r="2"><c r="A2" t="str"><v>客户代码</v></c><c r="B2" t="str"><v>名称</v></c><c r="C2" t="str"><v>金额</v></c></row>
+                  <row r="3"><c r="A3"><v>1001</v></c><c r="B3" t="str"><v>公开客户</v></c><c r="C3"><v>1000</v></c></row>
+                </sheetData>
+                """));
+        }
+
+        var output = Path.Combine(directory, "preheader_compiler_name_out.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
+
+        using var zip = ZipFile.OpenRead(output);
+        var sheet = Read(zip, NarrowSheet);
+        var stylesOut = Read(zip, Styles);
+        var amountId = Attr(Assert.Single(stylesOut.Descendants(Ns + "numFmt"),
+            node => Attr(node, "formatCode") == "#,##0.00;-#,##0.00"), "numFmtId");
+        Assert.Equal("0", CellFormat(sheet, stylesOut, "A3").Format);
+        Assert.Equal((amountId, "right"), CellFormat(sheet, stylesOut, "C3"));
+        new WorkbookIntegrityValidator().Validate(source, output);
+    }
+
+    [Fact]
     public void 两段表首段独立字段列名表头下方金额正常排版()
     {
         var source = MakeWorkbook(fileName: "two_segment_header.xlsx");
