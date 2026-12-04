@@ -36,16 +36,11 @@ public partial class MainWindow : FluentWindow
 
     public MainWindow()
     {
-        LoadMainWindowContent();
+        InitializeComponent();
         _logDocument = GetLogTextBox().Document;
         UpdateInputDisplay();
         SetIdleState();
         AppendLog("系统就绪，请先选择输入来源（输出目录可选，不选则默认输出到源文件同目录）。");
-    }
-
-    private void LoadMainWindowContent()
-    {
-        System.Windows.Application.LoadComponent(this, new Uri("/Excel数值格式批处理器.App;component/MainWindow.xaml", UriKind.Relative));
     }
 
     private T GetRequiredElement<T>(string name) where T : class

@@ -30,10 +30,10 @@ public class MainWindowSourceTests
     }
 
     [Fact]
-    public void 主窗口和顶部标题均应显示Excel出报告排版器()
+    public void 主窗口和顶部标题均应显示当前版本()
     {
         var root = ReadXaml().Root!;
-        Assert.Equal("Excel出报告排版器", (string?)root.Attribute("Title"));
-        Assert.Equal("Excel出报告排版器", (string?)root.Descendants(root.Name.Namespace + "TitleBar").Single().Attribute("Title"));
+        Assert.Equal("Excel出报告排版器 2.2", (string?)root.Attribute("Title"));
+        Assert.Equal("Excel出报告排版器 2.2", (string?)root.Descendants(root.Name.Namespace + "TitleBar").Single().Attribute("Title"));
     }
 }

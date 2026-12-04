@@ -5,7 +5,8 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
         mc:Ignorable="d"
-        Title="Excel出报告排版器" Height="620" Width="940" MinHeight="580" MinWidth="920"
+        Title="Excel出报告排版器 2.2" Height="620" Width="940" MinHeight="580" MinWidth="920"
+        Icon="pack://application:,,,/Assets/app.ico"
         WindowStartupLocation="CenterScreen"
         ExtendsContentIntoTitleBar="True"
         WindowBackdropType="Mica"
@@ -17,7 +18,7 @@
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
-        <ui:TitleBar Grid.Row="0" Title="Excel出报告排版器">
+        <ui:TitleBar Grid.Row="0" Title="Excel出报告排版器 2.2">
             <ui:TitleBar.Resources>
                 <Style TargetType="ui:TitleBarButton" BasedOn="{StaticResource {x:Type ui:TitleBarButton}}">
                     <Style.Triggers>
