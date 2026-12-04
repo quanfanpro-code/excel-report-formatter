@@ -287,6 +287,42 @@ public sealed class ThemeAndStyleRewriterTests
         Assert.Null(formats[3]);
     }
 
+    [Theory]
+    [InlineData("&K05+000审计复核页眉", "&\"Times New Roman,Regular\"审计复核页眉")]
+    [InlineData("&C&K05+000审计复核页眉", "&C&\"Times New Roman,Regular\"审计复核页眉")]
+    [InlineData("&C&K04-025审计复核页眉", "&C&\"Times New Roman,Regular\"审计复核页眉")]
+    [InlineData("&C&KFF0000审计复核页眉", "&C&\"Times New Roman,Regular\"审计复核页眉")]
+    [InlineData("&C&&K05+000字面量", "&C&\"Times New Roman,Regular\"&&K05+000字面量")]
+    public void 页眉页脚颜色控制码应完整剥离且保留双写与号(string text, string expected)
+    {
+        Assert.Equal(expected, PrintLayoutRewriter.CleanHeaderFooterText(text));
+    }
+
+    [Fact]
+    public void 保留原格式的千元缩放和日期列也按实际显示长度记录列宽()
+    {
+        var styles = Document("styleSheet", """
+            <numFmts count="2"><numFmt numFmtId="190" formatCode="#,##0.00,"/><numFmt numFmtId="191" formatCode="yyyy-mm-dd"/></numFmts>
+            <fonts count="2"><font><sz val="10"/><name val="宋体"/></font><font><sz val="12"/><name val="宋体"/></font></fonts>
+            <cellXfs count="3"><xf numFmtId="0" fontId="0"/>
+              <xf numFmtId="190" fontId="1" applyNumberFormat="1"/><xf numFmtId="191" fontId="1" applyNumberFormat="1"/></cellXfs>
+            """);
+        var sheet = Document("worksheet", """
+            <sheetData>
+              <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>金额（千元）</v></c><c r="C1" t="str"><v>日期</v></c></row>
+              <row r="2"><c r="A2" t="str"><v>甲</v></c><c r="B2" s="1"><v>1234567.89</v></c><c r="C2" s="2"><v>45292</v></c></row>
+            </sheetData>
+            """);
+        var analysis = new ColumnAnalysisResult(new SheetBounds(1, 2, 1, 3, false), 1, 1,
+            new HashSet<int>(), new Dictionary<int, string>());
+        var widths = new Dictionary<int, double>();
+
+        new NumberFormatRewriter().RewriteWorksheet(sheet, styles, analysis, widths);
+
+        Assert.True(widths[2] >= 12.5, $"千元缩放列宽不足：{widths.GetValueOrDefault(2)}");
+        Assert.True(widths[3] >= 14.5, $"日期列宽不足：{widths.GetValueOrDefault(3)}");
+    }
+
     private static void AssertFont(XElement font, string name)
     {
         Assert.Equal("Times New Roman", (string?)font.Element(Ns + name)?.Attribute("val"));

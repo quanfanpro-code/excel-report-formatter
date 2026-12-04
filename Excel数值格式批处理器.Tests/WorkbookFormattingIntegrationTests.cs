@@ -1235,6 +1235,43 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
     }
 
     [Fact]
+    public void 无显式打印区且带图表时不新建打印区并保留默认打印范围()
+    {
+        var source = MakeWorkbook(fileName: "chart_print.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            Write(archive, "xl/drawings/drawing1.xml", XDocument.Parse(
+                """<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"/>"""));
+            Write(archive, "xl/worksheets/_rels/sheet1.xml.rels", new XDocument(
+                new XElement(PackageRel + "Relationships",
+                    new XElement(PackageRel + "Relationship",
+                        new XAttribute("Id", "rId1"),
+                        new XAttribute("Type", $"{Rel}/drawing"),
+                        new XAttribute("Target", "../drawings/drawing1.xml")))));
+            var sheet = Read(archive, NarrowSheet);
+            sheet.Root!.Add(new XElement(Ns + "drawing", new XAttribute(Rel + "id", "rId1")));
+            Write(archive, NarrowSheet, sheet);
+            var contentTypes = Read(archive, "[Content_Types].xml");
+            contentTypes.Root!.Add(new XElement(OpenXmlPackageHelper.ContentTypesNs + "Override",
+                new XAttribute("PartName", "/xl/drawings/drawing1.xml"),
+                new XAttribute("ContentType", "application/vnd.openxmlformats-officedocument.drawing+xml")));
+            Write(archive, "[Content_Types].xml", contentTypes);
+        }
+
+        var output = Path.Combine(directory, "chart_print_out.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
+
+        using var zip = ZipFile.OpenRead(output);
+        var names = Read(zip, Workbook).Descendants(Ns + "definedName").ToArray();
+        Assert.DoesNotContain(names, name => Attr(name, "localSheetId") == "0" && Attr(name, "name") == "_xlnm.Print_Area");
+        Assert.Equal("'窄表'!$1:$3", FindName(names, "0", "_xlnm.Print_Titles").Value);
+        var sheetOut = Read(zip, NarrowSheet);
+        Assert.Equal("9", Attr(sheetOut.Root!.Element(Ns + "pageSetup")!, "paperSize"));
+        Assert.NotNull(sheetOut.Root.Element(Ns + "drawing"));
+        new WorkbookIntegrityValidator().Validate(source, output);
+    }
+
+    [Fact]
     public void 已有打印区时重复表头只覆盖区内行且不包含区外备注()
     {
         var source = MakeWorkbook(fileName: "print_area_guard.xlsx");
@@ -1699,6 +1736,22 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         Assert.EndsWith("_已排版.xlsx", output, StringComparison.Ordinal);
         new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
         Assert.True(File.Exists(output));
+    }
+
+    [Fact]
+    public void 指定输出目录由规划到落盘统一使用已排版后缀()
+    {
+        var source = MakeWorkbook(fileName: "规划输出.xlsx");
+        var outputRoot = Path.Combine(directory, "规划成果");
+        var request = new BatchRequest(InputMode.Files, [source], null, false, outputRoot, FullMode);
+
+        var operation = Assert.Single(new FileBatchPlanner().Plan(request));
+        Assert.Equal(Path.Combine(outputRoot, "规划输出_已排版.xlsx"), operation.OutputPath);
+
+        new ExcelWorkbookFormatter().FormatFile(operation.SourcePath, operation.OutputPath, FullMode);
+
+        Assert.True(File.Exists(operation.OutputPath));
+        new WorkbookIntegrityValidator().Validate(source, operation.OutputPath);
     }
 
     private string MakeWorkbook(int extraRows = 0, string fileName = "原表.xlsx")

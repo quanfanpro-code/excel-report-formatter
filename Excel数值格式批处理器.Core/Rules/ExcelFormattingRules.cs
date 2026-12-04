@@ -19,14 +19,22 @@ public static class ExcelFormattingRules
     private const double CentimetersPerInch = 2.54d;
     private static readonly string[] IdentifierKeywords =
     [
-        "序号", "编号", "代码", "编码", "行次", "栏次", "凭证号", "发票号", "账号", "税号",
-        "邮编", "手机号", "电话号", "联系电话", "办公电话", "附注", "注释", "备注"
+        "序号", "编号", "代码", "编码", "行次", "行数", "栏次", "凭证号", "凭证字号", "字号",
+        "发票号", "账号", "税号", "证件号", "身份证号", "邮编", "手机号", "电话号",
+        "联系电话", "办公电话", "附注", "注释", "备注"
     ];
     private static readonly string[] NonMonetaryKeywords =
     [
         "年度", "年份", "月份", "期间", "期数", "天数", "月数", "笔数", "张数",
-        "人数", "户数", "套数", "件数", "份数", "数量", "电话", "手机"
+        "人数", "户数", "套数", "件数", "份数", "数量", "电话", "手机",
+        "会计年月", "会计期间", "分摊系数", "系数", "权重", "比例系数",
+        "折旧年限", "使用年限", "摊销年限", "年限"
     ];
+    // 列名带具体四位年份时表示横向年度对比金额列，只有泛指年份才按年份列排除。
+    private static readonly Regex SpecificYearLabel = new(
+        @"(?:19|20)[0-9]{2}\s*年", RegexOptions.CultureInvariant);
+    private static readonly Regex FormatDecorationToken = new(
+        """\\.|"[^"]*"|\[[^\]]*\]""", RegexOptions.CultureInvariant);
     private static readonly string[] MonetaryUnitLabels = ["（元）", "（万元）", "(元)", "(万元)"];
     private static readonly string[] MonetaryKeywords =
     [
@@ -118,54 +126,85 @@ public static class ExcelFormattingRules
         var total = 0;
         foreach (var section in SplitFormatSections(numberFormat))
         {
-            for (var i = 0; i < section.Length; i++)
+            total += CountSectionScalingCommas(section);
+        }
+
+        return total;
+    }
+
+    /// <summary>
+    /// 按单个格式段估算显示长度时使用的最小缩放逗号数，避免正负两段各有一个逗号被误当成百万缩放。
+    /// </summary>
+    public static int GetUnitScalingCommaCount(string? numberFormat)
+    {
+        if (string.IsNullOrEmpty(numberFormat))
+        {
+            return 0;
+        }
+
+        var minimum = int.MaxValue;
+        foreach (var section in SplitFormatSections(numberFormat))
+        {
+            var count = CountSectionScalingCommas(section);
+            if (count > 0)
             {
-                var character = section[i];
-                if (character == '\\')
-                {
-                    i++;
-                    continue;
-                }
-
-                if (character == '"')
-                {
-                    var end = section.IndexOf('"', i + 1);
-                    i = end < 0 ? section.Length : end;
-                    continue;
-                }
-
-                if (character == '[')
-                {
-                    var end = section.IndexOf(']', i + 1);
-                    i = end < 0 ? section.Length : end;
-                    continue;
-                }
-
-                if (character != ',')
-                {
-                    continue;
-                }
-
-                var runEnd = i;
-                while (runEnd + 1 < section.Length && section[runEnd + 1] == ',')
-                {
-                    runEnd++;
-                }
-
-                var previous = i > 0 ? section[i - 1] : '\0';
-                var nextIndex = runEnd + 1;
-                var next = nextIndex < section.Length ? section[nextIndex] : '\0';
-                var previousIsPlaceholder = previous is '0' or '#' or '?';
-                var nextIsPlaceholder = next is '0' or '#' or '?';
-
-                // 千分位逗号后面紧跟另一个占位符，属于分组而非单位缩放。
-                if (previousIsPlaceholder && (next == '\0' || next == '.' || !nextIsPlaceholder))
-                {
-                    total += runEnd - i + 1;
-                }
-
-                i = runEnd;
+                minimum = Math.Min(minimum, count);
             }
+        }
+
+        return minimum == int.MaxValue ? 0 : minimum;
+    }
+
+    private static int CountSectionScalingCommas(string section)
+    {
+        var total = 0;
+        for (var i = 0; i < section.Length; i++)
+        {
+            var character = section[i];
+            if (character == '\\')
+            {
+                i++;
+                continue;
+            }
+
+            if (character == '"')
+            {
+                var end = section.IndexOf('"', i + 1);
+                i = end < 0 ? section.Length : end;
+                continue;
+            }
+
+            if (character == '[')
+            {
+                var end = section.IndexOf(']', i + 1);
+                i = end < 0 ? section.Length : end;
+                continue;
+            }
+
+            if (character != ',')
+            {
+                continue;
+            }
+
+            var runEnd = i;
+            while (runEnd + 1 < section.Length && section[runEnd + 1] == ',')
+            {
+                runEnd++;
+            }
+
+            var previous = i > 0 ? section[i - 1] : '\0';
+            var nextIndex = runEnd + 1;
+            var next = nextIndex < section.Length ? section[nextIndex] : '\0';
+            var previousIsPlaceholder = previous is '0' or '#' or '?';
+            var nextIsPlaceholder = next is '0' or '#' or '?';
+
+            // 千分位逗号后面紧跟另一个占位符，属于分组而非单位缩放。
+            if (previousIsPlaceholder && (next == '\0' || next == '.' || !nextIsPlaceholder))
+            {
+                total += runEnd - i + 1;
+            }
+
+            i = runEnd;
         }
 
         return total;
@@ -265,7 +304,39 @@ public static class ExcelFormattingRules
             return false;
         }
 
-        return NonMonetaryKeywords.Any(word => text.Contains(word, StringComparison.Ordinal));
+        // “2025年度”“2024年1-12月”等带具体年份的横向对比列是金额列，只有泛指年度仍按年份列排除。
+        var withoutSpecificYear = SpecificYearLabel.Replace(text, "");
+        return NonMonetaryKeywords.Any(word => withoutSpecificYear.Contains(word, StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// 识别纯前导补零编号格式（如 0000、000000），剥离颜色与引号文字后只允许连续的 0。
+    /// </summary>
+    public static bool IsZeroPaddedNumberFormat(string? numberFormat)
+    {
+        if (string.IsNullOrWhiteSpace(numberFormat))
+        {
+            return false;
+        }
+
+        var hasZeros = false;
+        foreach (var section in SplitFormatSections(numberFormat))
+        {
+            var stripped = FormatDecorationToken.Replace(section, "").Trim();
+            if (stripped.Length == 0)
+            {
+                continue;
+            }
+
+            if (stripped.Length < 2 || stripped.Any(character => character != '0'))
+            {
+                return false;
+            }
+
+            hasZeros = true;
+        }
+
+        return hasZeros;
     }
 
     internal static bool IsMonetaryUnitLabel(string? text) => Array.IndexOf(MonetaryUnitLabels, text) >= 0;

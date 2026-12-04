@@ -64,9 +64,13 @@ public sealed class A4PageLayoutAnalyzer
         var prefix = OpenXmlPackageHelper.FormatSheetPrefix(sheetName);
         var (headerStartRow, headerEndRow) = ResolvePrintTitleRows(
             worksheetDoc, sharedStrings, columnAnalysis, existingPrintAreas, activeAreas, cancellationToken);
+        // 原表没有显式打印区且带图表时，保留 Excel 默认打印范围，避免新建打印区把图表裁到纸外。
+        var keepDefaultPrintArea = existingPrintAreas is not { Count: > 0 } && sheet.Element(Ns + "drawing") is not null;
         return new A4PagePlan(portrait ? PageOrientation.Portrait : PageOrientation.Landscape, 1, fitHeight,
             maxAreaWidthPoints, totalHeightPoints, portraitRatio,
-            FormattableString.Invariant($"{prefix}!${start}${bounds.MinRow}:${end}${bounds.MaxRow}"),
+            keepDefaultPrintArea
+                ? null
+                : FormattableString.Invariant($"{prefix}!${start}${bounds.MinRow}:${end}${bounds.MaxRow}"),
             BuildPrintTitlesFormula(prefix, headerStartRow, headerEndRow, existingPrintAreas, activeAreas));
     }
 

@@ -321,7 +321,7 @@ public sealed class PrintLayoutRewriter
 
             if (next is 'K' or 'k'
                 && position + 7 < text.Length
-                && IsHexColor(text.AsSpan(position + 2, 6)))
+                && (IsHexColor(text.AsSpan(position + 2, 6)) || IsThemeColor(text.AsSpan(position + 2, 6))))
             {
                 position += 8;
                 continue;
@@ -388,6 +388,13 @@ public sealed class PrintLayoutRewriter
         return value.Length == 6;
     }
 
+    /// <summary>Excel 主题色格式：两位十进制主题色索引 + 加号或减号 + 三位十进制明暗偏移，如 05+000。</summary>
+    private static bool IsThemeColor(ReadOnlySpan<char> value) =>
+        value.Length == 6
+        && char.IsAsciiDigit(value[0]) && char.IsAsciiDigit(value[1])
+        && value[2] is '+' or '-'
+        && char.IsAsciiDigit(value[3]) && char.IsAsciiDigit(value[4]) && char.IsAsciiDigit(value[5]);
+
     private static string NormalizeHeaderFooterFont(string fontSpec)
     {
         var comma = fontSpec.IndexOf(',');
@@ -433,15 +440,26 @@ public sealed class PrintLayoutRewriter
 
     public void EnsureDefinedNames(XDocument workbookDoc, int localSheetIndex, A4PagePlan plan)
     {
+        var entries = new List<(string Name, string Formula)>();
+        if (plan.PrintAreaFormula is { } areaFormula)
+        {
+            entries.Add(("_xlnm.Print_Area", areaFormula));
+        }
+
+        if (plan.PrintTitlesFormula is { } titlesFormula)
+        {
+            entries.Add(("_xlnm.Print_Titles", titlesFormula));
+        }
+
+        if (entries.Count == 0)
+        {
+            return;
+        }
+
         var workbook = workbookDoc.Root!;
         var containers = EnsureDefinedNameContainers(workbook);
-        foreach (var (name, formula) in new[] { ("_xlnm.Print_Area", plan.PrintAreaFormula), ("_xlnm.Print_Titles", plan.PrintTitlesFormula) })
+        foreach (var (name, formula) in entries)
         {
-            if (formula is null)
-            {
-                continue;
-            }
-
             foreach (var names in containers)
             {
                 var existing = names.Elements(Ns + "definedName").FirstOrDefault(node =>

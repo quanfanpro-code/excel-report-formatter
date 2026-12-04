@@ -77,7 +77,7 @@
      - `bool IsNonMonetaryHeaderText(string? headerText)`：命中非金额关键词（`序号、编号、代码、编码、行次、栏次、年度、年份、月份、期间、凭证号、发票号、账号、税号、手机、电话、邮编、天数、月数、笔数、张数、人数、户数、套数、件数、份数、数量、期数`）且**不同时包含**金额后缀词（`金额、单价、原值、净值、余额、费用、成本、税额、合计、（元）、（万元）、(元)、(万元)`）时返回 `true`。
      - `bool ShouldFormat(CellInspectionInfo cell)`：非数字、日期值、日期格式均返回 `false`。
 3. `Planning\FileBatchPlanner.cs`：
-   - 保留现有文件/文件夹扫描、未指定输出目录自动追加 `_已排版.xlsx`、重名避让 ` (2)` 逻辑。
+   - 保留现有文件/文件夹扫描、成品统一追加 `_已排版.xlsx`（无论是否指定输出目录）、重名避让 `_已排版_2` 逻辑。
    - 新增规则：
      - 跳过 `~$` 开头的 Excel 临时锁定文件；
      - 校验每一条计划的 `SourcePath` 与 `OutputPath`（经 `Path.GetFullPath` 规范化后不区分大小写）绝不相同，若相同立即抛出 `InvalidOperationException`。

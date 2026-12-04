@@ -190,6 +190,33 @@ public sealed class A4PageLayoutAnalyzerTests
     }
 
     [Fact]
+    public void 无显式打印区但带图表时保留默认打印范围并仍设置重复表头()
+    {
+        var plan = Analyze("""
+            <sheetData>
+              <row r="1"><c r="A1" t="str"><v>月份</v></c><c r="B1" t="str"><v>金额</v></c></row>
+              <row r="2"><c r="A2" t="str"><v>1月</v></c><c r="B2"><v>100</v></c></row>
+            </sheetData>
+            <drawing/>
+            """, new SheetBounds(1, 2, 1, 2, false), headerEnd: 1);
+
+        Assert.Null(plan.PrintAreaFormula);
+        Assert.Equal("'明细'!$1:$1", plan.PrintTitlesFormula);
+        Assert.Equal(PageOrientation.Portrait, plan.Orientation);
+    }
+
+    [Fact]
+    public void 没有需要写入的定义名时不创建空的定义名容器()
+    {
+        var workbook = XDocument.Parse($"""<workbook xmlns="{OpenXmlPackageHelper.SpreadsheetNs}"><sheets/></workbook>""");
+
+        new PrintLayoutRewriter().EnsureDefinedNames(workbook, 0,
+            new A4PagePlan(PageOrientation.Portrait, 1, 0, 0, 0, 1, null, null));
+
+        Assert.Null(workbook.Root!.Element(Ns + "definedNames"));
+    }
+
+    [Fact]
     public void 已取消时停止分析()
     {
         Assert.Throws<OperationCanceledException>(() => new A4PageLayoutAnalyzer().Analyze(

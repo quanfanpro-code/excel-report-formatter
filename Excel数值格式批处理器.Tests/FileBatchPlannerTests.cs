@@ -53,12 +53,12 @@ public sealed class FileBatchPlannerTests : IDisposable
             first =>
             {
                 Assert.Equal(Path.Combine(sourceRoot, "顶层.xlsx"), first.SourcePath);
-                Assert.Equal(Path.Combine(outputRoot, "顶层.xlsx"), first.OutputPath);
+                Assert.Equal(Path.Combine(outputRoot, "顶层_已排版.xlsx"), first.OutputPath);
             },
             second =>
             {
                 Assert.Equal(Path.Combine(nestedFolder, "深层.xlsx"), second.SourcePath);
-                Assert.Equal(Path.Combine(outputRoot, "一层", "二层", "深层.xlsx"), second.OutputPath);
+                Assert.Equal(Path.Combine(outputRoot, "一层", "二层", "深层_已排版.xlsx"), second.OutputPath);
             });
     }
 
@@ -84,7 +84,7 @@ public sealed class FileBatchPlannerTests : IDisposable
 
         var single = Assert.Single(plan);
         Assert.Equal(Path.Combine(sourceRoot, "顶层.xlsx"), single.SourcePath);
-        Assert.Equal(Path.Combine(outputRoot, "顶层.xlsx"), single.OutputPath);
+        Assert.Equal(Path.Combine(outputRoot, "顶层_已排版.xlsx"), single.OutputPath);
     }
 
     [Fact]
@@ -112,8 +112,8 @@ public sealed class FileBatchPlannerTests : IDisposable
         var outputPaths = plan.Select(item => item.OutputPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         Assert.Equal(2, plan.Count);
-        Assert.Contains(Path.Combine(outputRoot, "报表.xlsx"), outputPaths);
-        Assert.Contains(Path.Combine(outputRoot, "报表 (2).xlsx"), outputPaths);
+        Assert.Contains(Path.Combine(outputRoot, "报表_已排版.xlsx"), outputPaths);
+        Assert.Contains(Path.Combine(outputRoot, "报表_已排版_2.xlsx"), outputPaths);
     }
 
     [Fact]
@@ -394,7 +394,7 @@ public sealed class FileBatchPlannerTests : IDisposable
         var root = Directory.CreateDirectory(Path.Combine(_tempRoot, "送审目录")).FullName;
         var source = Path.Combine(root, "独立附表.xlsx");
         var output = Directory.CreateDirectory(Path.Combine(root, "排版成果")).FullName;
-        var previous = Path.Combine(output, "独立附表.xlsx");
+        var previous = Path.Combine(output, "独立附表_已排版.xlsx");
         File.WriteAllText(source, "源");
         File.WriteAllText(previous, "上一轮成品");
 
@@ -402,7 +402,58 @@ public sealed class FileBatchPlannerTests : IDisposable
 
         var single = Assert.Single(plan);
         Assert.Equal(source, single.SourcePath);
-        Assert.Equal(Path.Combine(output, "独立附表 (2).xlsx"), single.OutputPath);
+        Assert.Equal(Path.Combine(output, "独立附表_已排版_2.xlsx"), single.OutputPath);
+    }
+
+    [Fact]
+    public void 指定输出目录时成品统一加已排版后缀并在重名时顺序避让()
+    {
+        var sourceRoot = Directory.CreateDirectory(Path.Combine(_tempRoot, "费用目录")).FullName;
+        var outputRoot = Directory.CreateDirectory(Path.Combine(_tempRoot, "审定成果")).FullName;
+        var singleA = Path.Combine(sourceRoot, "费用附表.xlsx");
+        var nested = Directory.CreateDirectory(Path.Combine(sourceRoot, "明细")).FullName;
+        var singleB = Path.Combine(nested, "明细附表.xlsx");
+        File.WriteAllText(singleA, "a");
+        File.WriteAllText(singleB, "b");
+        File.WriteAllText(Path.Combine(outputRoot, "费用附表_已排版.xlsx"), "人工复核版");
+
+        var plan = new FileBatchPlanner().Plan(CreateRequest(InputMode.Folder, [], sourceRoot, true, outputRoot))
+            .OrderBy(item => item.SourcePath).ToList();
+
+        Assert.Collection(
+            plan,
+            first =>
+            {
+                Assert.Equal(singleA, first.SourcePath);
+                Assert.Equal(Path.Combine(outputRoot, "费用附表_已排版_2.xlsx"), first.OutputPath);
+            },
+            second =>
+            {
+                Assert.Equal(singleB, second.SourcePath);
+                Assert.Equal(Path.Combine(outputRoot, "明细", "明细附表_已排版.xlsx"), second.OutputPath);
+            });
+    }
+
+    [Fact]
+    public void 递归扫描时统一带已排版标记的旧成品一律跳过不二次排版()
+    {
+        var sourceRoot = Directory.CreateDirectory(Path.Combine(_tempRoot, "清空重跑目录")).FullName;
+        var outputRoot = Path.Combine(_tempRoot, "输出成果");
+        var originalA = Path.Combine(sourceRoot, "费用附表.xlsx");
+        var originalB = Path.Combine(sourceRoot, "明细附表.xlsx");
+        File.WriteAllText(originalA, "源一");
+        File.WriteAllText(originalB, "源二");
+        // 模拟输出目录被清空后，旧成品散落在输入目录中的情况。
+        File.WriteAllText(Path.Combine(sourceRoot, "费用附表_已排版.xlsx"), "旧成品一");
+        File.WriteAllText(Path.Combine(sourceRoot, "明细附表_已排版_2.xlsx"), "旧成品二");
+
+        var plan = new FileBatchPlanner().Plan(CreateRequest(InputMode.Folder, [], sourceRoot, true, outputRoot))
+            .OrderBy(item => item.SourcePath).ToList();
+
+        Assert.Equal(2, plan.Count);
+        Assert.All(plan, item => Assert.DoesNotContain("_已排版", Path.GetFileName(item.SourcePath), StringComparison.Ordinal));
+        Assert.Contains(plan, item => item.SourcePath == originalA);
+        Assert.Contains(plan, item => item.SourcePath == originalB);
     }
 
     [Fact]

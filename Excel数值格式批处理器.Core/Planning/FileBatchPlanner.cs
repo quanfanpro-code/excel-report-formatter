@@ -16,6 +16,8 @@ public sealed class FileBatchPlanner
             throw new ArgumentException("至少要选择一种处理类型。");
         }
 
+        EnsureOutputRootIsNotSourceRoot(request);
+
         var rawPlan = request.Mode switch
         {
             InputMode.Files => CollectFilePairs(request),
@@ -45,6 +47,33 @@ public sealed class FileBatchPlanner
         }
 
         return finalPlan;
+    }
+
+    /// <summary>
+    /// 显式输出目录若与源文件所在目录相同，仍按原有防呆规则拒绝，避免成品与原稿混放。
+    /// </summary>
+    private static void EnsureOutputRootIsNotSourceRoot(BatchRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.OutputRootDirectory))
+        {
+            return;
+        }
+
+        var outputRoot = EnsureTrailingSeparator(ResolveCanonicalPath(request.OutputRootDirectory));
+        IEnumerable<string> sourceRoots = request.Mode switch
+        {
+            InputMode.Folder when !string.IsNullOrWhiteSpace(request.SelectedFolder) =>
+                [EnsureTrailingSeparator(ResolveCanonicalPath(request.SelectedFolder))],
+            InputMode.Files => request.SelectedFiles
+                .Where(IsSupportedExcelFile)
+                .Select(path => Path.GetDirectoryName(Path.GetFullPath(path))!)
+                .Select(directory => EnsureTrailingSeparator(ResolveCanonicalPath(directory))),
+            _ => []
+        };
+        if (sourceRoots.Any(root => string.Equals(root, outputRoot, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new InvalidOperationException($"输出目录不能与源文件所在目录相同：{request.OutputRootDirectory}");
+        }
     }
 
     internal static string ResolveCanonicalPath(string path)
@@ -122,7 +151,7 @@ public sealed class FileBatchPlanner
         {
             var outputPath = string.IsNullOrWhiteSpace(request.OutputRootDirectory)
                 ? WithFormattedSuffix(sourcePath)
-                : Path.Combine(request.OutputRootDirectory, Path.GetFileName(sourcePath));
+                : WithFormattedSuffix(Path.Combine(request.OutputRootDirectory, Path.GetFileName(sourcePath)));
             plan.Add(new PlannedFileOperation(sourcePath, outputPath));
         }
 
@@ -135,9 +164,9 @@ public sealed class FileBatchPlanner
             .Where(IsSupportedExcelFile)
             .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
             .Select(path => new PlannedFileOperation(path,
-                string.IsNullOrWhiteSpace(request.OutputRootDirectory)
-                    ? WithFormattedSuffix(path)
-                    : Path.Combine(request.OutputRootDirectory, Path.GetRelativePath(request.SelectedFolder!, path))))
+                WithFormattedSuffix(string.IsNullOrWhiteSpace(request.OutputRootDirectory)
+                    ? path
+                    : Path.Combine(request.OutputRootDirectory, Path.GetRelativePath(request.SelectedFolder!, path)))))
             .ToList();
     }
 

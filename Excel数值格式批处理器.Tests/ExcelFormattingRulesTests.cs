@@ -119,6 +119,18 @@ public class ExcelFormattingRulesTests
     }
 
     [Theory]
+    [InlineData("#,##0.00,", 1)]
+    [InlineData("#,##0.00,,", 2)]
+    [InlineData("#,##0.00,;[Red]-#,##0.00,", 1)]
+    [InlineData("#,##0.00,;[Red]-#,##0.00,,", 1)]
+    [InlineData("#,##0.00", 0)]
+    [InlineData(null, 0)]
+    public void 单位缩放显示估算按单段取最小逗号数(string? format, int expected)
+    {
+        Assert.Equal(expected, ExcelFormattingRules.GetUnitScalingCommaCount(format));
+    }
+
+    [Theory]
     [InlineData(";;;", true)]
     [InlineData(";", true)]
     [InlineData(";;", true)]
@@ -242,11 +254,64 @@ public class ExcelFormattingRulesTests
     [InlineData("天数", true)]
     [InlineData("费用编码（元）说明", true)]
     [InlineData("备注金额说明", true)]
+    [InlineData("会计年月", true)]
+    [InlineData("会计期间", true)]
+    [InlineData("凭证字号", true)]
+    [InlineData("字号", true)]
+    [InlineData("科目编码", true)]
+    [InlineData("科目代码", true)]
+    [InlineData("分摊系数", true)]
+    [InlineData("系数", true)]
+    [InlineData("权重", true)]
+    [InlineData("比例系数", true)]
+    [InlineData("折旧年限", true)]
+    [InlineData("使用年限", true)]
+    [InlineData("摊销年限", true)]
+    [InlineData("年限", true)]
+    [InlineData("证件号", true)]
+    [InlineData("身份证号", true)]
+    [InlineData("信用代码", true)]
+    [InlineData("税号", true)]
+    [InlineData("银行账号", true)]
+    [InlineData("分摊金额", false)]
+    [InlineData("分摊系数金额", false)]
+    [InlineData("所属年度", true)]
+    [InlineData("会计年度", true)]
+    [InlineData("年份", true)]
+    [InlineData("2025年度", false)]
+    [InlineData("2024年度", false)]
+    [InlineData("2025年", false)]
+    [InlineData("2024年1-12月", false)]
+    [InlineData("2025年度（审定）", false)]
+    [InlineData("2024年笔数", true)]
     [InlineData(" \t ", false)]
     [InlineData(null, false)]
     public void 非金额表头_应排除非金额列并保留金额列(string? text, bool expected)
     {
         Assert.Equal(expected, ExcelFormattingRules.IsNonMonetaryHeaderText(text));
+    }
+
+    [Theory]
+    [InlineData("0000", true)]
+    [InlineData("000", true)]
+    [InlineData("000000", true)]
+    [InlineData("00000000", true)]
+    [InlineData("[Blue]000000", true)]
+    [InlineData("\"编号\"000000", true)]
+    [InlineData("0000;0000", true)]
+    [InlineData("0000;", true)]
+    [InlineData("0", false)]
+    [InlineData("0000.00", false)]
+    [InlineData("0,000", false)]
+    [InlineData("0000%", false)]
+    [InlineData("#,##0.00", false)]
+    [InlineData("0000;-0000", false)]
+    [InlineData("0000-0000", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void 纯前导补零编号格式应被识别并保护(string? format, bool expected)
+    {
+        Assert.Equal(expected, ExcelFormattingRules.IsZeroPaddedNumberFormat(format));
     }
 
     [Theory]

@@ -10,14 +10,17 @@ public sealed class HeaderAndColumnAnalyzer
 {
     private static readonly XNamespace Ns = OpenXmlPackageHelper.SpreadsheetNs;
     private static readonly Regex SpecificPeriodLabel = new(
-        @"\A(?:(?:19[0-9]{2}|20[0-9]{2}|2100)年?|(?:[1-9]|1[0-2])月|[Qq][1-4]|[一二三四]季度)\z");
+        @"\A(?:(?:19[0-9]{2}|20[0-9]{2}|2100)(?:年(?:度)?)?|(?:[1-9]|1[0-2])月|[Qq][1-4]|[一二三四]季度)\z");
 
     private static readonly FrozenSet<string> StrongHeaderLabels = new[]
     {
-        "序号", "编号", "凭证号", "项目", "项目名称", "名称", "摘要", "日期", "金额", "审核金额",
-        "数量", "单价", "单位", "规格", "型号", "科目", "行次", "备注", "部门", "期初", "期末",
-        "借方", "贷方", "余额"
+        "序号", "编号", "凭证号", "凭证字号", "项目", "项目名称", "名称", "摘要", "日期", "金额", "审核金额",
+        "数量", "单价", "单位", "规格", "型号", "科目", "科目编码", "科目名称", "行次", "备注", "部门",
+        "期初", "期初余额", "期末", "期末余额", "发生额", "借方", "贷方", "余额", "会计年月", "会计期间", "字号"
     }.ToFrozenSet(StringComparer.Ordinal);
+
+    private static readonly string[] PreHeaderInfoLabels =
+        ["编制单位", "编制日期", "币种", "金额单位", "制表", "报送日期"];
 
     public ColumnAnalysisResult Analyze(
         XDocument worksheetDoc, IReadOnlyList<string> sharedStrings, CancellationToken cancellationToken = default) =>
@@ -273,22 +276,13 @@ public sealed class HeaderAndColumnAnalyzer
         for (var row = searchStart; row <= searchEnd; row++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!rows.TryGetValue(row, out var cells) || IsTitleRow(cells, row)
-                || !cells.All(cell => cell.Text is not null || IsHeaderYear(cell)))
+            if (!rows.TryGetValue(row, out var cells) || !IsHeaderCandidate(rows, row, cells, out _))
             {
                 continue;
             }
 
-            var textCount = cells.Count(cell => cell.Text is not null);
-            var yearNumbers = cells.Where(cell => cell.Text is null).Select(cell => cell.Number!.Value).ToList();
-            if (yearNumbers.Count >= 2 && !ArePlausibleHeaderYears(yearNumbers))
-            {
-                continue;
-            }
-
-            // 常规表头至少含 2 个文本格；“项目｜2024｜2025”这类 1 个文本格配至少 2 个连续年份且下方存在数据行也识别为表头。
-            var isSingleTextWithYears = textCount == 1 && yearNumbers.Count >= 2 && HasFollowingDataRow(rows, row);
-            if (textCount < 2 && !isSingleTextWithYears)
+            // 表前“编制单位：…｜日期：…｜币种：…”说明行不能盖过下方真正的业务表头。
+            if (LooksLikePreHeaderInfoRow(cells) && HasLaterStrongHeaderRow(rows, row, searchEnd, cancellationToken))
             {
                 continue;
             }
@@ -298,6 +292,60 @@ public sealed class HeaderAndColumnAnalyzer
         }
 
         return (0, 0);
+    }
+
+    private static bool IsHeaderCandidate(SortedDictionary<int, List<SheetCell>> rows, int row, List<SheetCell> cells,
+        out bool singleTextWithYears)
+    {
+        singleTextWithYears = false;
+        if (IsTitleRow(cells, row) || !cells.All(cell => cell.Text is not null || IsHeaderYear(cell)))
+        {
+            return false;
+        }
+
+        var textCount = cells.Count(cell => cell.Text is not null);
+        var yearNumbers = cells.Where(cell => cell.Text is null).Select(cell => cell.Number!.Value).ToList();
+        if (yearNumbers.Count >= 2 && !ArePlausibleHeaderYears(yearNumbers))
+        {
+            return false;
+        }
+
+        // 常规表头至少含 2 个文本格；“项目｜2024｜2025”这类 1 个文本格配至少 2 个连续年份且下方存在数据行也识别为表头。
+        singleTextWithYears = textCount == 1 && yearNumbers.Count >= 2 && HasFollowingDataRow(rows, row);
+        return textCount >= 2 || singleTextWithYears;
+    }
+
+    private static bool ContainsStrongHeaderLabels(List<SheetCell> cells) =>
+        cells.Any(cell => cell.Text is { } text && StrongHeaderLabels.Contains(text.Trim()));
+
+    private static bool LooksLikePreHeaderInfoRow(List<SheetCell> cells) =>
+        cells.Any(cell => cell.Text is { } text
+            && (text.Contains('：') || text.Contains(':')
+                || PreHeaderInfoLabels.Any(label => text.Contains(label, StringComparison.Ordinal))));
+
+    private static bool HasLaterStrongHeaderRow(SortedDictionary<int, List<SheetCell>> rows, int startRow, int endRow,
+        CancellationToken cancellationToken)
+    {
+        foreach (var (row, cells) in rows)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (row <= startRow)
+            {
+                continue;
+            }
+
+            if (row > endRow)
+            {
+                return false;
+            }
+
+            if (IsHeaderCandidate(rows, row, cells, out _) && ContainsStrongHeaderLabels(cells))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static int ExtendHeader(SortedDictionary<int, List<SheetCell>> rows, int start, int limit,

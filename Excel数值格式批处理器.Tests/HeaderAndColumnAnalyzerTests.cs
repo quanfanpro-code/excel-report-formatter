@@ -571,6 +571,87 @@ public sealed class HeaderAndColumnAnalyzerTests
             .Single(cell => (string?)cell.Attribute("r") == "B2").Attribute("s"));
     }
 
+    [Fact]
+    public void 表前信息行不得压过下方含标准业务列名的真实表头()
+    {
+        var worksheet = Worksheet("""
+            <row r="1">
+              <c r="A1" t="str"><v>编制单位</v></c><c r="B1" t="str"><v>公开样本单位</v></c>
+              <c r="C1" t="str"><v>日期</v></c><c r="D1" t="str"><v>2025-12-31</v></c>
+              <c r="E1" t="str"><v>币种</v></c><c r="F1" t="str"><v>人民币</v></c>
+              <c r="G1" t="str"><v>单位</v></c><c r="H1" t="str"><v>元</v></c>
+            </row>
+            <row r="2">
+              <c r="A2" t="str"><v>科目编码</v></c><c r="B2" t="str"><v>科目名称</v></c>
+              <c r="C2" t="str"><v>期初余额</v></c><c r="D2" t="str"><v>借方发生额</v></c>
+              <c r="E2" t="str"><v>贷方发生额</v></c><c r="F2" t="str"><v>期末余额</v></c>
+              <c r="G2" t="str"><v>凭证字号</v></c><c r="H2" t="str"><v>会计年月</v></c>
+            </row>
+            <row r="3">
+              <c r="A3"><v>1001</v></c><c r="B3" t="str"><v>库存现金</v></c>
+              <c r="C3"><v>1000</v></c><c r="D3"><v>500</v></c><c r="E3"><v>200</v></c>
+              <c r="F3"><v>1300</v></c><c r="G3"><v>1002</v></c><c r="H3"><v>202511</v></c>
+            </row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((2, 2), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Contains(1, analysis.ExcludedColumns);
+        Assert.Contains(7, analysis.ExcludedColumns);
+        Assert.Contains(8, analysis.ExcludedColumns);
+        Assert.DoesNotContain(3, analysis.ExcludedColumns);
+    }
+
+    [Fact]
+    public void 横向具体年度对比金额列不得命中年度排除规则()
+    {
+        var worksheet = Worksheet("""
+            <row r="1">
+              <c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>2025年度</v></c>
+              <c r="C1" t="str"><v>2024年度</v></c>
+            </row>
+            <row r="2">
+              <c r="A2" t="str"><v>主营业务收入</v></c><c r="B2"><v>8523512.55</v></c>
+              <c r="C2"><v>8746580.55</v></c>
+            </row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 1), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Empty(analysis.ExcludedColumns);
+    }
+
+    [Fact]
+    public void 前导补零编号格式原样保留不改成两位小数金额()
+    {
+        var worksheet = Worksheet("""
+            <row r="1">
+              <c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>单据号</v></c>
+              <c r="C1" t="str"><v>金额</v></c>
+            </row>
+            <row r="2">
+              <c r="A2" t="str"><v>甲</v></c><c r="B2" s="1"><v>1002</v></c><c r="C2"><v>100</v></c>
+            </row>
+            """);
+        var styles = XDocument.Parse($"""
+            <styleSheet xmlns="{OpenXmlPackageHelper.SpreadsheetNs}">
+              <numFmts count="1"><numFmt numFmtId="167" formatCode="000000"/></numFmts>
+              <cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="167"/></cellXfs>
+            </styleSheet>
+            """);
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+        Assert.DoesNotContain(2, analysis.ExcludedColumns);
+
+        new NumberFormatRewriter().RewriteWorksheet(worksheet, styles, analysis, new Dictionary<int, double>());
+
+        Assert.Equal("1", (string?)worksheet.Descendants(OpenXmlPackageHelper.SpreadsheetNs + "c")
+            .Single(cell => (string?)cell.Attribute("r") == "B2").Attribute("s"));
+        Assert.NotEqual("0", (string?)worksheet.Descendants(OpenXmlPackageHelper.SpreadsheetNs + "c")
+            .Single(cell => (string?)cell.Attribute("r") == "C2").Attribute("s"));
+    }
+
     private static XDocument Worksheet(string rows, params string[] mergeReferences)
     {
         var worksheet = XDocument.Parse($"""

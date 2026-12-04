@@ -6,12 +6,14 @@
    - 边界样本 5 张表：千元单位缩放、窄列金额、条件格式百分比、含逗号表名、已有彩色页眉页脚；
    - 显示精度样本 1 张表：启用“以显示精度为准”的比例分摊与公式；
    - 实务加固样本包括局部隐藏的负数和二十八磅长金额；
-   - 两份格式依赖样本分别验证工作表中的公式和名称管理器中的公式。
+   - 两份格式依赖样本分别验证工作表中的公式和名称管理器中的公式；
+   - 实务复核样本 6 张表：带图表默认打印范围、横向年度金额、表前信息行与补零编号、
+     分摊系数、千元与日期换字体防井号、主题色页眉页脚。
 2. 调用仓库内当前编译的 Excel数值格式批处理器.Core 引擎完成排版；
 3. 校验排版后的单元格格式、对齐继承、打印设置、单位缩放、列宽与页眉页脚；
 4. 默认严格模式：缺少 officecli、Microsoft Excel 自动化或 PDF 字体检查依赖时直接以非零退出码失败；
    仅在显式传入 --allow-skip 时才允许跳过（用于无实机环境的开发自测）。
-5. 使用真实 Excel 只读打开并导出 PDF，核验 A4、无井号、中文字体宋体、西文字体新罗马；
+5. 使用真实 Excel 只读打开并导出 PDF，核验 A4、无井号、图表保留、中文字体宋体、西文字体新罗马；
 6. 执行一次发布，确认输出目录包含项目许可和第三方组件许可声明。
 """
 
@@ -26,9 +28,11 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 import openpyxl
+from openpyxl.chart import BarChart, Reference
 from openpyxl.formatting.rule import Rule
 from openpyxl.styles import Font, PatternFill, Border, Side
 from openpyxl.styles.differential import DifferentialStyle
@@ -56,6 +60,9 @@ CELL_SRC = OUT_DIR / "公开格式依赖公式_源表.xlsx"
 CELL_OUT = OUT_DIR / "公开格式依赖公式_已排版.xlsx"
 NAMED_CELL_SRC = OUT_DIR / "公开格式依赖定义名_源表.xlsx"
 NAMED_CELL_OUT = OUT_DIR / "公开格式依赖定义名_已排版.xlsx"
+V216_SRC = OUT_DIR / "公开实务复核_源表.xlsx"
+V216_OUT = OUT_DIR / "公开实务复核_已排版.xlsx"
+V216_PDF = OUT_DIR / "公开实务复核_已排版.pdf"
 
 NS_S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 NS_MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -322,6 +329,70 @@ def build_hard_sample(path: Path) -> None:
     wb.save(path)
 
 
+def build_v216_sample(path: Path) -> None:
+    wb = openpyxl.Workbook()
+
+    # 表 1：带图表且没有显式打印区，排版后必须保留默认打印范围，PDF 不得裁掉图表。
+    ws1 = wb.active
+    ws1.title = "图表打印"
+    ws1["A1"], ws1["B1"] = "月份", "费用"
+    for row, (month, amount) in enumerate([("1月", 1000), ("2月", 1200), ("3月", 900)], 2):
+        ws1.cell(row, 1, month)
+        ws1.cell(row, 2, amount)
+    chart = BarChart()
+    chart.title = "各月费用分析"
+    chart.add_data(Reference(ws1, min_col=2, min_row=1, max_row=4), titles_from_data=True)
+    chart.set_categories(Reference(ws1, min_col=1, min_row=2, max_row=4))
+    ws1.add_chart(chart, "A7")
+
+    # 表 2：横向年度对比的金额列。
+    ws2 = wb.create_sheet("横向年度金额")
+    ws2["A1"], ws2["B1"], ws2["C1"] = "项目", "2025年度", "2024年度"
+    ws2["A2"], ws2["B2"], ws2["C2"] = "主营业务收入", 8523512.55, 8746580.55
+    ws2["A3"], ws2["B3"], ws2["C3"] = "合计", 8523512.55, 8746580.55
+
+    # 表 3：表前信息行 + 科目编码、凭证字号、会计年月与补零单据号。
+    ws3 = wb.create_sheet("表前信息与编号")
+    for column, value in enumerate(["编制单位", "公开样本单位", "日期", "2025-12-31", "币种", "人民币", "单位", "元"], 1):
+        ws3.cell(1, column, value)
+    for column, value in enumerate(
+        ["科目编码", "科目名称", "期初余额", "借方发生额", "贷方发生额", "期末余额", "凭证字号", "会计年月", "单据号"], 1
+    ):
+        ws3.cell(2, column, value)
+    for column, value in enumerate([1001, "库存现金", 1000, 500, 200, 1300, 1002, 202511, 1002], 1):
+        cell = ws3.cell(3, column, value)
+        if column in (7, 9):
+            cell.number_format = "000000"
+
+    # 表 4：分摊系数不是金额列，分摊金额仍按金额排版。
+    ws4 = wb.create_sheet("分摊系数")
+    ws4["A1"], ws4["B1"], ws4["C1"] = "项目", "分摊系数", "分摊金额"
+    ws4["A2"], ws4["B2"], ws4["C2"] = "甲", 0.0049, 490000
+
+    # 表 5：保留原格式的千元金额与日期在换字体后不得变成井号。
+    ws5 = wb.create_sheet("千元日期防井号")
+    ws5["A1"], ws5["B1"], ws5["C1"] = "项目", "金额（千元）", "日期"
+    ws5["A2"] = "甲"
+    ws5["B2"] = 1234567.89
+    ws5["B2"].number_format = "#,##0.00,"
+    ws5["C2"] = datetime(2025, 12, 31)
+    ws5["C2"].number_format = "yyyy-mm-dd"
+    for column in ("A", "B", "C"):
+        ws5.column_dimensions[column].width = 8
+    ws5["B2"].font = Font(name="微软雅黑", size=10)
+    ws5["C2"].font = Font(name="微软雅黑", size=12)
+
+    # 表 6：主题色页眉页脚与双写与号字面量。
+    ws6 = wb.create_sheet("主题色页眉")
+    ws6["A1"], ws6["B1"] = "项目", "金额"
+    ws6["A2"], ws6["B2"] = "甲", 100
+    ws6.oddHeader.center.text = "&K05+000审计复核页眉"
+    ws6.oddFooter.center.text = "&K04-025审计复核页脚"
+    ws6.firstHeader.center.text = "&&K05+000字面量"
+
+    wb.save(path)
+
+
 def build_alt_branch_sample(path: Path) -> None:
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -570,6 +641,72 @@ def verify_precision_sample(path: Path, formatted_stdout: str) -> None:
     assert ws["D2"].number_format == "General", f"显示精度工作簿的公式格式被改写: {ws['D2'].number_format}"
     assert "warnings=1" in formatted_stdout, f"未记录显示精度保护提示: {formatted_stdout}"
     print("PRECISION_XML_CHECKS=PASS")
+
+
+def verify_v216_sample(path: Path) -> None:
+    wb = openpyxl.load_workbook(path, data_only=False)
+
+    chart_sheet = wb["图表打印"]
+    assert chart_sheet["A2"].number_format == "General", f"月份列被误改: {chart_sheet['A2'].number_format}"
+    for coord in ("B2", "B3", "B4"):
+        assert chart_sheet[coord].number_format == "#,##0.00;-#,##0.00", (
+            f"图表数据金额未格式化: {coord}={chart_sheet[coord].number_format}"
+        )
+
+    horizontal = wb["横向年度金额"]
+    for coord in ("B2", "C2", "B3", "C3"):
+        assert horizontal[coord].number_format == "#,##0.00;-#,##0.00", (
+            f"横向年度金额未格式化: {coord}={horizontal[coord].number_format}"
+        )
+    assert horizontal["A2"].number_format == "General"
+
+    meta = wb["表前信息与编号"]
+    for coord in ("A3", "H3"):
+        assert meta[coord].number_format == "General", f"科目编码或会计年月被误改: {coord}={meta[coord].number_format}"
+    for coord in ("G3", "I3"):
+        assert meta[coord].number_format == "000000", f"补零编号格式被改写: {coord}={meta[coord].number_format}"
+    for coord in ("C3", "D3", "E3", "F3"):
+        assert meta[coord].number_format == "#,##0.00;-#,##0.00", (
+            f"科目余额金额未格式化: {coord}={meta[coord].number_format}"
+        )
+
+    allocation = wb["分摊系数"]
+    assert allocation["B2"].number_format == "General", f"分摊系数被误改: {allocation['B2'].number_format}"
+    assert allocation["C2"].number_format == "#,##0.00;-#,##0.00", (
+        f"分摊金额未格式化: {allocation['C2'].number_format}"
+    )
+
+    date_sheet = wb["千元日期防井号"]
+    assert date_sheet["B2"].number_format == "#,##0.00,", f"千元缩放格式被改写: {date_sheet['B2'].number_format}"
+    assert date_sheet["C2"].number_format == "yyyy-mm-dd", f"日期格式被改写: {date_sheet['C2'].number_format}"
+    assert date_sheet.column_dimensions["B"].width >= 10.5, (
+        f"千元缩放列未按显示长度拓宽: {date_sheet.column_dimensions['B'].width}"
+    )
+    assert date_sheet.column_dimensions["C"].width >= 14.5, (
+        f"日期列未按显示长度拓宽: {date_sheet.column_dimensions['C'].width}"
+    )
+
+    with zipfile.ZipFile(path, "r") as z:
+        workbook = ET.fromstring(z.read("xl/workbook.xml"))
+        names = {
+            (dn.attrib.get("name"), dn.attrib.get("localSheetId")): dn.text
+            for dn in workbook.findall(f".//{{{NS_S}}}definedName")
+        }
+        assert ("_xlnm.Print_Area", "0") not in names, "带图表工作表被强行新建打印区"
+        assert names.get(("_xlnm.Print_Titles", "0")) == "'图表打印'!$1:$1", (
+            f"图表表重复表头错误: {names.get(('_xlnm.Print_Titles', '0'))}"
+        )
+
+        header_footer = ET.fromstring(z.read("xl/worksheets/sheet6.xml")).find(f"{{{NS_S}}}headerFooter")
+        header = header_footer.find(f"{{{NS_S}}}oddHeader").text or ""
+        footer = header_footer.find(f"{{{NS_S}}}oddFooter").text or ""
+        assert "审计复核页眉" in header and "05+000" not in header, f"主题色页眉未清理: {header!r}"
+        assert "审计复核页脚" in footer and "04-025" not in footer, f"主题色页脚未清理: {footer!r}"
+        first_header = header_footer.find(f"{{{NS_S}}}firstHeader")
+        if first_header is not None and first_header.text:
+            assert "&&K05+000" in first_header.text, f"双写与号字面量被误删: {first_header.text!r}"
+
+    print("V216_XML_CHECKS=PASS")
 
 
 def verify_hard_sample(path: Path) -> None:
@@ -882,6 +1019,83 @@ def verify_hard_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
     print("HARD_PDF_CHECK=PASS")
 
 
+def verify_v216_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
+    if not require_python_dependency("win32com.client", "V216_EXCEL_COM_CHECK"):
+        return
+    if not require_python_dependency("pymupdf", "V216_PDF_CHECK"):
+        return
+
+    import win32com.client  # type: ignore
+    import pymupdf  # type: ignore
+
+    excel = win32com.client.DispatchEx("Excel.Application")
+    excel.Visible = False
+    excel.DisplayAlerts = False
+    try:
+        wb = excel.Workbooks.Open(str(xlsx_path), ReadOnly=True)
+        try:
+            chart_sheet = wb.Worksheets("图表打印")
+            assert chart_sheet.ChartObjects().Count >= 1, "带图表工作表的图表丢失"
+            assert (chart_sheet.PageSetup.PrintArea or "") == "", (
+                f"带图表工作表被强行新建打印区: {chart_sheet.PageSetup.PrintArea!r}"
+            )
+
+            horizontal = wb.Worksheets("横向年度金额")
+            assert horizontal.Range("B2").Text.strip() == "8,523,512.55", (
+                f"横向年度金额显示异常: {horizontal.Range('B2').Text!r}"
+            )
+
+            meta = wb.Worksheets("表前信息与编号")
+            assert meta.Range("A3").Text.strip() == "1001", f"科目编码显示异常: {meta.Range('A3').Text!r}"
+            assert meta.Range("C3").Text.strip() == "1,000.00", f"期初余额显示异常: {meta.Range('C3').Text!r}"
+            assert meta.Range("G3").Text.strip() == "001002", f"凭证字号显示异常: {meta.Range('G3').Text!r}"
+            assert meta.Range("H3").Text.strip() == "202511", f"会计年月显示异常: {meta.Range('H3').Text!r}"
+            assert meta.Range("I3").Text.strip() == "001002", f"补零单据号显示异常: {meta.Range('I3').Text!r}"
+
+            allocation = wb.Worksheets("分摊系数")
+            assert allocation.Range("B2").Text.strip() == "0.0049", (
+                f"分摊系数显示异常: {allocation.Range('B2').Text!r}"
+            )
+            assert allocation.Range("C2").Text.strip() == "490,000.00", (
+                f"分摊金额显示异常: {allocation.Range('C2').Text!r}"
+            )
+
+            date_sheet = wb.Worksheets("千元日期防井号")
+            scaling_text = date_sheet.Range("B2").Text.strip()
+            date_text = date_sheet.Range("C2").Text.strip()
+            assert "#" not in scaling_text and scaling_text == "1,234.57", f"千元缩放显示异常: {scaling_text!r}"
+            assert "#" not in date_text and date_text == "2025-12-31", f"日期显示异常: {date_text!r}"
+
+            themed = wb.Worksheets("主题色页眉")
+            center_header = themed.PageSetup.CenterHeader or ""
+            assert "审计复核页眉" in center_header and "05+000" not in center_header, (
+                f"主题色页眉显示异常: {center_header!r}"
+            )
+
+            if pdf_path.exists():
+                pdf_path.unlink()
+            wb.ExportAsFixedFormat(0, str(pdf_path))
+        finally:
+            wb.Close(SaveChanges=False)
+    finally:
+        excel.Quit()
+    print("V216_EXCEL_COM_CHECK=PASS")
+
+    doc = pymupdf.open(str(pdf_path))
+    text = "\n".join(page.get_text() for page in doc)
+    doc.close()
+    compact_text = re.sub(r"\s+", "", text)
+    assert "###" not in text, "实务复核样本 PDF 仍出现井号"
+    assert "各月费用分析" in text, "带图表工作表导出的 PDF 未保留图表标题"
+    assert "8,523,512.55" in compact_text, "PDF 未显示横向年度金额"
+    assert "001002" in compact_text and "202511" in compact_text, "PDF 未保留补零凭证号或会计年月"
+    assert "0.0049" in compact_text, "PDF 未保留分摊系数原值"
+    assert "490,000.00" in compact_text, "PDF 未显示分摊金额"
+    assert "1,234.57" in compact_text and "2025-12-31" in compact_text, "PDF 未显示千元金额或日期"
+    assert "审计复核页眉" in text and "05+000" not in text, "PDF 主题色页眉未正确渲染"
+    print("V216_PDF_CHECK=PASS")
+
+
 def verify_cell_formula_excel(src: Path, dst: Path, *, use_defined_name: bool) -> None:
     if not require_python_dependency("win32com.client", "CELL_FORMULA_EXCEL_CHECK"):
         return
@@ -956,6 +1170,7 @@ def main() -> None:
     build_edge_sample(EDGE_SRC)
     build_precision_sample(PRECISION_SRC)
     build_hard_sample(HARD_SRC)
+    build_v216_sample(V216_SRC)
     build_alt_branch_sample(ALT_SRC)
     build_cell_formula_sample(CELL_SRC, use_defined_name=False)
     build_cell_formula_sample(NAMED_CELL_SRC, use_defined_name=True)
@@ -965,6 +1180,7 @@ def main() -> None:
     run_core_formatter(csproj, EDGE_SRC, EDGE_OUT)
     precision_stdout = run_core_formatter(csproj, PRECISION_SRC, PRECISION_OUT)
     run_core_formatter(csproj, HARD_SRC, HARD_OUT)
+    run_core_formatter(csproj, V216_SRC, V216_OUT)
     cell_stdout = run_core_formatter(csproj, CELL_SRC, CELL_OUT)
     named_cell_stdout = run_core_formatter(csproj, NAMED_CELL_SRC, NAMED_CELL_OUT)
     run_core_formatter_expect_skip(csproj, ALT_SRC, ALT_OUT)
@@ -973,16 +1189,18 @@ def main() -> None:
     verify_edge_sample(EDGE_OUT)
     verify_precision_sample(PRECISION_OUT, precision_stdout)
     verify_hard_sample(HARD_OUT)
+    verify_v216_sample(V216_OUT)
     verify_cell_formula_sample(CELL_OUT, cell_stdout, use_defined_name=False)
     verify_cell_formula_sample(NAMED_CELL_OUT, named_cell_stdout, use_defined_name=True)
 
-    for output in (OUT_XLSX, EDGE_OUT, PRECISION_OUT, HARD_OUT, CELL_OUT, NAMED_CELL_OUT):
+    for output in (OUT_XLSX, EDGE_OUT, PRECISION_OUT, HARD_OUT, V216_OUT, CELL_OUT, NAMED_CELL_OUT):
         verify_officecli(output)
 
     verify_excel_and_pdf(OUT_XLSX, OUT_PDF)
     verify_edge_excel_and_pdf(EDGE_OUT, EDGE_PDF)
     verify_precision_excel(PRECISION_OUT)
     verify_hard_excel_and_pdf(HARD_OUT, HARD_PDF)
+    verify_v216_excel_and_pdf(V216_OUT, V216_PDF)
     verify_cell_formula_excel(CELL_SRC, CELL_OUT, use_defined_name=False)
     verify_cell_formula_excel(NAMED_CELL_SRC, NAMED_CELL_OUT, use_defined_name=True)
     verify_publish_licenses()

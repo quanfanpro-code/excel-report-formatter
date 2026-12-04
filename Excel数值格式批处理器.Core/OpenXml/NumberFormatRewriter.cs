@@ -56,7 +56,7 @@ public sealed class NumberFormatRewriter
         }
 
         var mappedStyles = new Dictionary<int, int>();
-        var formatActions = new Dictionary<int, CellFormatAction>();
+        var formatDecisions = new Dictionary<int, CellFormatDecision>();
         var formatted = 0;
         var rowIndex = 0;
         foreach (var row in OpenXmlPackageHelper.EnumerateAllRows(worksheetDoc.Root!))
@@ -72,8 +72,7 @@ public sealed class NumberFormatRewriter
                 cancellationToken.ThrowIfCancellationRequested();
                 StylesheetRewriter.RewriteRichText(cell.Elements(Ns + "is"), cancellationToken);
                 column = OpenXmlPackageHelper.ResolveColumnIndex(cell, column);
-                if (isSubHeaderRow || rowIndex <= columnAnalysis.HeaderEndRow
-                    || excludedColumns.Contains(column) || !IsNumeric(cell))
+                if (rowIndex <= columnAnalysis.HeaderEndRow || !IsNumeric(cell))
                 {
                     continue;
                 }
@@ -81,41 +80,65 @@ public sealed class NumberFormatRewriter
                 var index = (int?)cell.Attribute("s") ?? 0;
                 if (index < 0 || index >= stylesByIndex.Count)
                 {
+                    if (isSubHeaderRow || excludedColumns.Contains(column))
+                    {
+                        continue;
+                    }
+
                     throw new InvalidOperationException($"单元格样式索引 {index} 超出范围。");
                 }
 
-                if (!formatActions.TryGetValue(index, out var action))
+                if (!formatDecisions.TryGetValue(index, out var decision))
                 {
                     var style = stylesByIndex[index];
                     var numFmt = GetEffectiveNumberFormat(style, parentStyles);
                     var code = formatCodes.GetValueOrDefault(numFmt);
-                    action = ExcelFormattingRules.IsBuiltInDateFormatId(numFmt) || numFmt is (>= 27 and <= 36 or >= 50 and <= 54)
-                        || ExcelFormattingRules.IsDateNumberFormat(code)
+                    var action = IsDateStyle(numFmt, code)
                         ? CellFormatAction.Skip
-                        : ExcelFormattingRules.IsHiddenNumberFormat(code)
+                        : ExcelFormattingRules.IsHiddenNumberFormat(code) || ExcelFormattingRules.IsZeroPaddedNumberFormat(code)
                             ? CellFormatAction.Skip
                             : ExcelFormattingRules.HasLiteralPercentSign(code) || ExcelFormattingRules.HasUnitScalingCommas(code)
                                 ? CellFormatAction.PreserveAlign
                                 : ExcelFormattingRules.IsBuiltInPercentageFormatId(numFmt) || ExcelFormattingRules.IsPercentageNumberFormat(code)
                                     ? CellFormatAction.Percentage
                                     : CellFormatAction.Amount;
-                    formatActions.Add(index, action);
+                    decision = new CellFormatDecision(action, numFmt, code);
+                    formatDecisions.Add(index, decision);
                 }
 
-                if (action is CellFormatAction.Amount or CellFormatAction.Percentage)
+                if (isSubHeaderRow)
                 {
-                    RecordRequiredWidth(requiredColumnWidths, column, cell, action == CellFormatAction.Percentage,
-                        stylesByIndex[index], parentStyles, styles);
+                    continue;
+                }
+
+                var excluded = excludedColumns.Contains(column);
+                if (decision.Action is CellFormatAction.Amount or CellFormatAction.Percentage)
+                {
+                    if (!excluded)
+                    {
+                        RecordRequiredWidth(requiredColumnWidths, column, cell, decision.Action == CellFormatAction.Percentage,
+                            stylesByIndex[index], parentStyles, styles);
+                    }
+                }
+                else
+                {
+                    // 列宽检查与格式改写解耦：保留原格式的千元/百万元金额与日期列在换字体后同样要防井号。
+                    RecordPreservedWidth(requiredColumnWidths, column, cell, decision, stylesByIndex[index], parentStyles, styles);
+                }
+
+                if (excluded)
+                {
+                    continue;
                 }
 
                 if (!mappedStyles.TryGetValue(index, out var targetIndex))
                 {
                     targetIndex = index;
-                    if (action != CellFormatAction.Skip)
+                    if (decision.Action != CellFormatAction.Skip)
                     {
                         var style = stylesByIndex[index];
                         var clone = new XElement(style);
-                        clone.SetAttributeValue("numFmtId", action switch
+                        clone.SetAttributeValue("numFmtId", decision.Action switch
                         {
                             CellFormatAction.PreserveAlign => GetEffectiveNumberFormat(style, parentStyles),
                             CellFormatAction.Percentage => PercentageFormatId,
@@ -297,6 +320,128 @@ public sealed class NumberFormatRewriter
         requiredColumnWidths[column] = Math.Max(requiredColumnWidths.TryGetValue(column, out var existing) ? existing : 0, width);
     }
 
+    private static bool IsDateStyle(int numFmtId, string? code) =>
+        ExcelFormattingRules.IsBuiltInDateFormatId(numFmtId)
+        || numFmtId is (>= 27 and <= 36 or >= 50 and <= 54)
+        || ExcelFormattingRules.IsDateNumberFormat(code);
+
+    /// <summary>
+    /// 对保留原格式的日期列和单位缩放金额列，同样按实际显示文本估算最小列宽。
+    /// </summary>
+    private static void RecordPreservedWidth(IDictionary<int, double>? requiredColumnWidths, int column,
+        XElement cell, CellFormatDecision decision, XElement style, XElement[] parentStyles, XElement stylesRoot)
+    {
+        if (requiredColumnWidths is null)
+        {
+            return;
+        }
+
+        var isDate = IsDateStyle(decision.NumberFormatId, decision.NumberFormatCode);
+        var scalingCommas = ExcelFormattingRules.GetUnitScalingCommaCount(decision.NumberFormatCode);
+        if (!isDate && scalingCommas == 0)
+        {
+            return;
+        }
+
+        double length;
+        if (double.TryParse((string?)cell.Element(Ns + "v"), NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+            && double.IsFinite(value))
+        {
+            length = isDate
+                ? EstimateDateFormatLength(decision.NumberFormatCode, decision.NumberFormatId)
+                : (value / Math.Pow(1000, scalingCommas)).ToString("#,##0.00;-#,##0.00", CultureInfo.InvariantCulture).Length;
+        }
+        else if (cell.Element(Ns + "f") is not null)
+        {
+            length = isDate ? 12 : 14;
+        }
+        else
+        {
+            return;
+        }
+
+        var width = Math.Max(9, (length * 0.95 + 3 + ReadIndent(style, parentStyles))
+            * ReadFontScale(style, parentStyles, stylesRoot));
+        requiredColumnWidths[column] = Math.Max(requiredColumnWidths.TryGetValue(column, out var existing) ? existing : 0, width);
+    }
+
+    /// <summary>按日期格式中的年月日与文字标记估算显示文本长度，无法解析时按常见日期保守取值。</summary>
+    private static int EstimateDateFormatLength(string? format, int numFmtId)
+    {
+        if (string.IsNullOrWhiteSpace(format))
+        {
+            return numFmtId switch
+            {
+                18 or 19 or 20 or 21 or 45 or 46 or 47 => 8,
+                22 or 55 => 16,
+                _ => 10
+            };
+        }
+
+        var length = 0;
+        for (var i = 0; i < format.Length;)
+        {
+            var character = format[i];
+            if (character is '\\' or '_' or '*')
+            {
+                i += 2;
+                continue;
+            }
+
+            if (character == '"')
+            {
+                var end = format.IndexOf('"', i + 1);
+                if (end < 0)
+                {
+                    break;
+                }
+
+                length += end - i - 1;
+                i = end + 1;
+                continue;
+            }
+
+            if (character == '[')
+            {
+                var end = format.IndexOf(']', i + 1);
+                if (end < 0)
+                {
+                    break;
+                }
+
+                var token = format[(i + 1)..end];
+                length += token.ToLowerInvariant() is "h" or "hh" or "hhh" ? 3 : token.ToLowerInvariant() is "m" or "mm" or "s" or "ss" ? 2 : 0;
+                i = end + 1;
+                continue;
+            }
+
+            if (char.IsAsciiLetter(character))
+            {
+                var run = 1;
+                while (i + run < format.Length && char.ToLowerInvariant(format[i + run]) == char.ToLowerInvariant(character))
+                {
+                    run++;
+                }
+
+                length += char.ToLowerInvariant(character) switch
+                {
+                    'y' => run >= 3 ? 4 : 2,
+                    'd' => run >= 3 ? 4 : 2,
+                    'm' => 2,
+                    'h' or 's' => 2,
+                    _ => run
+                };
+                i += run;
+                continue;
+            }
+
+            length++;
+            i++;
+        }
+
+        return Math.Clamp(length, 5, 30);
+    }
+
     private static double ReadIndent(XElement style, XElement[] parents)
     {
         var alignment = style.Element(Ns + "alignment");
@@ -376,4 +521,6 @@ public sealed class NumberFormatRewriter
         Percentage,
         Amount
     }
+
+    private readonly record struct CellFormatDecision(CellFormatAction Action, int NumberFormatId, string? NumberFormatCode);
 }
