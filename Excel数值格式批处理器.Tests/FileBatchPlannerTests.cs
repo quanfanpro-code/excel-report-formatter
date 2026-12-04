@@ -319,7 +319,7 @@ public sealed class FileBatchPlannerTests : IDisposable
         var plan = new FileBatchPlanner().Plan(CreateRequest(InputMode.Files, [source], null, false, null));
 
         var single = Assert.Single(plan);
-        Assert.Equal(Path.Combine(folder, "决算附表_已排版 (2).xlsx"), single.OutputPath);
+        Assert.Equal(Path.Combine(folder, "决算附表_已排版_2.xlsx"), single.OutputPath);
     }
 
     [Fact]
@@ -358,7 +358,8 @@ public sealed class FileBatchPlannerTests : IDisposable
     {
         var folder = Directory.CreateDirectory(Path.Combine(_tempRoot, "决算目录")).FullName;
         var source = Path.Combine(folder, "决算附表.xlsx");
-        var generated = Path.Combine(folder, "决算附表_已排版.xlsx");
+        var generated = Path.Combine(folder, "决算附表_已排版 (2).xlsx");
+        File.WriteAllText(Path.Combine(folder, "决算附表_已排版.xlsx"), "已有成品");
         File.WriteAllText(source, "源");
         File.WriteAllText(generated, "首轮成品");
 
@@ -366,7 +367,25 @@ public sealed class FileBatchPlannerTests : IDisposable
 
         var single = Assert.Single(plan);
         Assert.Equal(source, single.SourcePath);
-        Assert.Equal(Path.Combine(folder, "决算附表_已排版 (2).xlsx"), single.OutputPath);
+        Assert.Equal(Path.Combine(folder, "决算附表_已排版_2.xlsx"), single.OutputPath);
+    }
+
+    [Fact]
+    public void 二百五十三字符文件名连续三轮只规划源表且完整保留成品后缀()
+    {
+        var source = Path.Combine(_tempRoot, new string('附', 248) + ".xlsx");
+        File.WriteAllText(source, "源");
+        var planner = new FileBatchPlanner();
+        var request = CreateRequest(InputMode.Folder, [], _tempRoot, false, null);
+
+        foreach (var suffix in new[] { "_已排版.xlsx", "_已排版_2.xlsx", "_已排版_3.xlsx" })
+        {
+            var planned = Assert.Single(planner.Plan(request));
+            Assert.Equal(source, planned.SourcePath);
+            Assert.EndsWith(suffix, planned.OutputPath);
+            Assert.True(Path.GetFileName(planned.OutputPath).Length <= 250);
+            File.WriteAllText(planned.OutputPath, "成品");
+        }
     }
 
     [Fact]
@@ -410,6 +429,17 @@ public sealed class FileBatchPlannerTests : IDisposable
         var plan = new FileBatchPlanner().Plan(CreateRequest(InputMode.Files, [formatted], null, false, null));
 
         Assert.Equal(Path.Combine(folder, "报表_已排版_2_2.xlsx"), Assert.Single(plan).OutputPath);
+    }
+
+    [Fact]
+    public void 手工选中序号本身过长的成品仍生成安全文件名()
+    {
+        var source = Path.Combine(_tempRoot, "表_已排版_" + new string('2', 242) + ".xlsx");
+        File.WriteAllText(source, "历史成品");
+
+        var plan = new FileBatchPlanner().Plan(CreateRequest(InputMode.Files, [source], null, false, null));
+
+        Assert.Equal(Path.Combine(_tempRoot, "表_已排版_2.xlsx"), Assert.Single(plan).OutputPath);
     }
 
     public void Dispose()

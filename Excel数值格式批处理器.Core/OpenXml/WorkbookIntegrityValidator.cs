@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.IO.Compression;
-using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 
@@ -10,9 +9,6 @@ public sealed class WorkbookIntegrityValidator
 {
     private static readonly XNamespace Ns = OpenXmlPackageHelper.SpreadsheetNs;
     private static readonly XNamespace McNs = OpenXmlPackageHelper.MarkupCompatibilityNs;
-    private static readonly Regex NumberFormatColorToken = new(
-        """\[(?:black|blue|cyan|green|magenta|red|white|yellow|color\d{1,2}|黑色|蓝色|青色|绿色|洋红色?|红色|白色|黄色|颜色\d{1,2})\]""",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     public const int MaxExcelCellFormats = 65_490;
     private static readonly HashSet<XName> SingletonWorksheetElements =
     [
@@ -43,8 +39,15 @@ public sealed class WorkbookIntegrityValidator
             ValidateTableDxfReferences(output, dxfCount);
             var precisionAsDisplayed = OpenXmlPackageHelper.IsPrecisionAsDisplayed(outputBook)
                 || OpenXmlPackageHelper.IsPrecisionAsDisplayed(sourceBook);
-            var containsFormatDependentFormula = sourceSheets.Any(sheet =>
-                OpenXmlPackageHelper.ContainsFormatDependentFormula(ReadRoot(source, sheet.EntryPath, Ns + "worksheet")));
+            var containsFormatDependentFormula = OpenXmlPackageHelper.ContainsFormatDependentDefinedName(sourceBook)
+                || sourceSheets.Any(sheet =>
+                    OpenXmlPackageHelper.ContainsFormatDependentFormula(ReadRoot(source, sheet.EntryPath, Ns + "worksheet")));
+            if (containsFormatDependentFormula
+                && !ReadDifferentialNumberFormats(sourceStyles).SequenceEqual(ReadDifferentialNumberFormats(outputStyles)))
+            {
+                throw new InvalidOperationException("工作簿包含依赖显示格式的公式，成品更改了差异样式的数字格式。");
+            }
+
             var preserveNumberFormats = precisionAsDisplayed || containsFormatDependentFormula;
             var preserveReason = precisionAsDisplayed && containsFormatDependentFormula
                 ? "以显示精度为准或依赖显示格式的公式"
@@ -65,7 +68,8 @@ public sealed class WorkbookIntegrityValidator
                     ReadCells(outputSheet, outputStrings, styleCount, cancellationToken));
                 if (preserveNumberFormats)
                 {
-                    ValidatePrecisionPreserved(sheet.Name, sourceSheet, sourceStyles, outputSheet, outputStyles!, preserveReason);
+                    ValidateNumberFormatsPreserved(sheet.Name, sourceSheet, sourceStyles, outputSheet, outputStyles!,
+                        preserveReason, containsFormatDependentFormula);
                 }
             }
         }
@@ -387,11 +391,16 @@ public sealed class WorkbookIntegrityValidator
         }
     }
 
-    private static void ValidatePrecisionPreserved(string sheetName, XElement sourceSheet, XElement? sourceStyles,
-        XElement outputSheet, XElement outputStyles, string reason)
+    private static IEnumerable<(int StyleIndex, string? FormatId, string? Code)> ReadDifferentialNumberFormats(XElement? styles) =>
+        (styles?.Elements(Ns + "dxfs").Elements(Ns + "dxf") ?? []).SelectMany((style, index) =>
+            style.Elements(Ns + "numFmt").Select(format =>
+                (index, (string?)format.Attribute("numFmtId"), (string?)format.Attribute("formatCode"))));
+
+    private static void ValidateNumberFormatsPreserved(string sheetName, XElement sourceSheet, XElement? sourceStyles,
+        XElement outputSheet, XElement outputStyles, string reason, bool preserveFormatColors)
     {
-        var sourceFormats = ReadNumericNumberFormats(sourceSheet, sourceStyles);
-        var outputFormats = ReadNumericNumberFormats(outputSheet, outputStyles);
+        var sourceFormats = ReadNumericNumberFormats(sourceSheet, sourceStyles, preserveFormatColors);
+        var outputFormats = ReadNumericNumberFormats(outputSheet, outputStyles, preserveFormatColors);
         foreach (var (cell, sourceFormat) in sourceFormats)
         {
             if (outputFormats.TryGetValue(cell, out var outputFormat) && !string.Equals(sourceFormat, outputFormat, StringComparison.Ordinal))
@@ -403,8 +412,20 @@ public sealed class WorkbookIntegrityValidator
         }
     }
 
-    private static Dictionary<(int Row, int Column), string> ReadNumericNumberFormats(XElement sheet, XElement? styles)
+    private static Dictionary<(int Row, int Column), string> ReadNumericNumberFormats(
+        XElement sheet, XElement? styles, bool preserveFormatColors)
     {
+        var cellStyles = styles?.Element(Ns + "cellXfs")?.Elements(Ns + "xf").ToArray() ?? [];
+        var parents = styles?.Element(Ns + "cellStyleXfs")?.Elements(Ns + "xf").ToArray() ?? [];
+        var customFormats = new Dictionary<int, string>();
+        foreach (var format in styles?.Elements(Ns + "numFmts").Elements(Ns + "numFmt") ?? [])
+        {
+            if ((int?)format.Attribute("numFmtId") is { } id && (string?)format.Attribute("formatCode") is { } code)
+            {
+                customFormats[id] = "code:" + (preserveFormatColors ? code : ExcelFormattingRules.NumberFormatColorToken.Replace(code, ""));
+            }
+        }
+
         var formats = new Dictionary<(int Row, int Column), string>();
         var rowIndex = 0;
         foreach (var row in OpenXmlPackageHelper.EnumerateAllRows(sheet))
@@ -414,12 +435,21 @@ public sealed class WorkbookIntegrityValidator
             foreach (var cell in OpenXmlPackageHelper.EnumerateAllCells(row))
             {
                 column = OpenXmlPackageHelper.ResolveColumnIndex(cell, column);
-                if (!IsNumeric(cell))
+                if (!IsNumeric(cell) && !(preserveFormatColors && cell.Element(Ns + "f") is not null))
                 {
                     continue;
                 }
 
-                formats[(rowIndex, column)] = ResolveNumberFormat(cell, styles);
+                var styleIndex = (int?)cell.Attribute("s") ?? 0;
+                if (cellStyles.Length > 0 && (styleIndex < 0 || styleIndex >= cellStyles.Length))
+                {
+                    formats[(rowIndex, column)] = "#invalid";
+                    continue;
+                }
+
+                var id = cellStyles.Length > 0 ? NumberFormatRewriter.GetEffectiveNumberFormat(cellStyles[styleIndex], parents) : 0;
+                formats[(rowIndex, column)] = customFormats.TryGetValue(id, out var code)
+                    ? code : "#" + id.ToString(CultureInfo.InvariantCulture);
             }
         }
 
@@ -431,41 +461,6 @@ public sealed class WorkbookIntegrityValidator
         && (cell.Element(Ns + "f") is not null
             || (double.TryParse((string?)cell.Element(Ns + "v"), NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
                 && double.IsFinite(value)));
-
-    private static string ResolveNumberFormat(XElement cell, XElement? styles)
-    {
-        if (styles is null)
-        {
-            return "#0";
-        }
-
-        var cellStyles = styles.Element(Ns + "cellXfs")?.Elements(Ns + "xf").ToList();
-        if (cellStyles is null || cellStyles.Count == 0)
-        {
-            return "#0";
-        }
-
-        var index = (int?)cell.Attribute("s") ?? 0;
-        if (index < 0 || index >= cellStyles.Count)
-        {
-            return "#invalid";
-        }
-
-        var parents = styles.Element(Ns + "cellStyleXfs")?.Elements(Ns + "xf").ToArray() ?? [];
-        var numFmtId = (int?)cellStyles[index].Attribute("numFmtId");
-        if ((numFmtId is null || (bool?)cellStyles[index].Attribute("applyNumberFormat") == false)
-            && (int?)cellStyles[index].Attribute("xfId") is { } parent && parent >= 0 && parent < parents.Length)
-        {
-            numFmtId = (int?)parents[parent].Attribute("numFmtId");
-        }
-
-        var id = numFmtId ?? 0;
-        var code = styles.Element(Ns + "numFmts")?.Elements(Ns + "numFmt")
-            .LastOrDefault(format => (int?)format.Attribute("numFmtId") == id)?.Attribute("formatCode")?.Value;
-        // 颜色标记只影响显示颜色，不影响计算；比对时统一剔除，避免红色日期去色被误判为格式改变。
-        return code is null ? "#" + id.ToString(CultureInfo.InvariantCulture)
-            : "code:" + NumberFormatColorToken.Replace(code, "");
-    }
 
     private static IEnumerable<CellSignature> ReadCells(XElement sheet, IReadOnlyList<string> sharedStrings,
         int? styleCount, CancellationToken cancellationToken)

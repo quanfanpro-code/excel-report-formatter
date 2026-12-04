@@ -1189,15 +1189,17 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
             stylesOut.Descendants(Ns + "numFmt").Select(node => Attr(node, "formatCode") ?? "").Take(4).ToArray());
     }
 
-    [Fact]
-    public void 隐藏格式单元格和条件格式保持隐藏语义()
+    [Theory]
+    [InlineData(";;;", "987654.32")]
+    [InlineData("0.00;;0.00", "-987654.32")]
+    public void 隐藏格式单元格和条件格式保持隐藏语义(string code, string value)
     {
         var source = MakeWorkbook(fileName: "hidden_formats.xlsx");
         using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
         {
             var styles = Read(archive, Styles);
             styles.Root!.AddFirst(new XElement(Ns + "numFmts",
-                new XElement(Ns + "numFmt", new XAttribute("numFmtId", 184), new XAttribute("formatCode", ";;;"))));
+                new XElement(Ns + "numFmt", new XAttribute("numFmtId", 184), new XAttribute("formatCode", code))));
             var xfs = styles.Root.Element(Ns + "cellXfs")!;
             var hiddenStyle = xfs.Elements().Count();
             xfs.Add(new XElement(Ns + "xf", new XAttribute("numFmtId", 184), new XAttribute("fontId", 0),
@@ -1210,7 +1212,7 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
             Write(archive, NarrowSheet, Document("worksheet", $"""
                 <sheetData>
                   <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>薪酬</v></c></row>
-                  <row r="2"><c r="A2" t="str"><v>甲</v></c><c r="B2" s="{hiddenStyle}"><v>987654.32</v></c></row>
+                  <row r="2"><c r="A2" t="str"><v>甲</v></c><c r="B2" s="{hiddenStyle}"><v>{value}</v></c></row>
                 </sheetData>
                 <conditionalFormatting sqref="B2">
                   <cfRule type="expression" dxfId="0" priority="1"><formula>TRUE</formula></cfRule>
@@ -1225,7 +1227,9 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         var sheet = Read(zip, NarrowSheet);
         var stylesOut = Read(zip, Styles);
         Assert.Equal("184", CellFormat(sheet, stylesOut, "B2").Format);
-        Assert.Contains(stylesOut.Descendants(Ns + "numFmt"), node => Attr(node, "formatCode") == ";;;");
+        Assert.Equal(code, Attr(Assert.Single(stylesOut.Descendants(Ns + "numFmt"),
+            node => Attr(node, "numFmtId") == "184"), "formatCode"));
+        Assert.Equal(value, Cell(sheet, "B2").Element(Ns + "v")!.Value);
         var dxfFormat = Assert.Single(stylesOut.Descendants(Ns + "dxf").Elements(Ns + "numFmt"));
         Assert.Equal(";;;", Attr(dxfFormat, "formatCode"));
     }
@@ -1481,15 +1485,31 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         Assert.Equal("#,##0.00;-#,##0.00", Attr(stylesOut.Descendants(Ns + "numFmt").Single(node => Attr(node, "numFmtId") == Attr(xf, "numFmtId")), "formatCode"));
     }
 
-    [Fact]
-    public void 依赖显示格式的公式保护整本原格式并给出提示()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void 依赖显示格式的公式及定义名保护整本原格式并给出提示(bool useDefinedName)
     {
+        const string code = "0.00;[Red]-0.00";
+        const string definedFormula = """CELL("format",'窄表'!$B$2)""";
+        var formula = useDefinedName ? "格式检查" : """CELL("color",B2)*10000""";
         var source = MakeWorkbook(fileName: "cell_formula.xlsx");
         using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
         {
+            if (useDefinedName)
+            {
+                var book = Read(archive, Workbook);
+                book.Root!.Element(Ns + "definedNames")!.Add(
+                    new XElement(Ns + "definedName", new XAttribute("name", formula), definedFormula));
+                Write(archive, Workbook, book);
+            }
+
             var styles = Read(archive, Styles);
             styles.Root!.AddFirst(new XElement(Ns + "numFmts",
-                new XElement(Ns + "numFmt", new XAttribute("numFmtId", 186), new XAttribute("formatCode", "0.00"))));
+                new XElement(Ns + "numFmt", new XAttribute("numFmtId", 186), new XAttribute("formatCode", code))));
+            styles.Root.Add(new XElement(Ns + "dxfs", new XAttribute("count", 1),
+                new XElement(Ns + "dxf", new XElement(Ns + "numFmt",
+                    new XAttribute("numFmtId", 201), new XAttribute("formatCode", code)))));
             var xfs = styles.Root.Element(Ns + "cellXfs")!;
             var numberStyle = xfs.Elements().Count();
             xfs.Add(new XElement(Ns + "xf", new XAttribute("numFmtId", 186), new XAttribute("fontId", 0),
@@ -1500,7 +1520,7 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
                 <sheetData>
                   <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>基数</v></c><c r="C1" t="str"><v>换算</v></c></row>
                   <row r="2"><c r="A2" t="str"><v>甲</v></c><c r="B2" s="{numberStyle}"><v>10000.25</v></c>
-                    <c r="C2"><f>IF(CELL("format",B2)="F2",B2,B2*1000)</f><v>10000.25</v></c></row>
+                    <c r="C2"><f>{formula}</f></c></row>
                 </sheetData>
                 """));
         }
@@ -1510,9 +1530,49 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
 
         Assert.Equal(0, result.FormattedCellCount);
         Assert.Contains("依赖显示格式的公式", Assert.Single(result.Warnings));
-        using var zip = ZipFile.OpenRead(output);
-        Assert.Equal("186", CellFormat(Read(zip, NarrowSheet), Read(zip, Styles), "B2").Format);
-        new WorkbookIntegrityValidator().Validate(source, output);
+        using (var zip = ZipFile.Open(output, ZipArchiveMode.Update))
+        {
+            var rewritten = Read(zip, Styles);
+            Assert.Equal("186", CellFormat(Read(zip, NarrowSheet), rewritten, "B2").Format);
+            var normal = Assert.Single(rewritten.Root!.Element(Ns + "numFmts")!.Elements(Ns + "numFmt"));
+            var differential = Assert.Single(rewritten.Root!.Element(Ns + "dxfs")!.Descendants(Ns + "numFmt"));
+            Assert.Equal(code, Attr(normal, "formatCode"));
+            Assert.Equal(code, Attr(differential, "formatCode"));
+            if (useDefinedName)
+            {
+                var name = Assert.Single(Read(zip, Workbook).Descendants(Ns + "definedName"),
+                    node => Attr(node, "name") == formula);
+                Assert.Equal(definedFormula, name.Value);
+            }
+
+            (useDefinedName ? differential : normal).SetAttributeValue("formatCode", "0.00;-0.00");
+            Write(zip, Styles, rewritten);
+        }
+
+        var error = Assert.Throws<InvalidOperationException>(() => new WorkbookIntegrityValidator().Validate(source, output));
+        Assert.Contains(useDefinedName ? "更改了差异样式的数字格式" : "B2 改变了数字格式", error.Message);
+    }
+
+    [Fact]
+    public void 定义名和工作表的引号内文字不会触发数字格式保护()
+    {
+        var source = MakeWorkbook(fileName: "cell_literal.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            var book = Read(archive, Workbook);
+            book.Root!.Element(Ns + "definedNames")!.Add(
+                new XElement(Ns + "definedName", new XAttribute("name", "说明文字"), "\"此处写有 \"\"CELL(\"\" 字样\""));
+            Write(archive, Workbook, book);
+            var sheet = Read(archive, NarrowSheet);
+            Cell(sheet, "E4").AddFirst(new XElement(Ns + "f", "IF(\"CELL(\"=\"\",0,1)"));
+            Write(archive, NarrowSheet, sheet);
+        }
+
+        var output = Path.Combine(directory, "cell_literal_out.xlsx");
+        var result = new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
+
+        Assert.Empty(result.Warnings);
+        Assert.True(result.FormattedCellCount > 0);
     }
 
     [Fact]
@@ -1524,7 +1584,8 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
             var styles = Read(archive, Styles);
             var fonts = styles.Root!.Element(Ns + "fonts")!;
             fonts.Add(new XElement(Ns + "font",
-                new XElement(Ns + "sz", new XAttribute("val", 24)),
+                new XElement(Ns + "b"),
+                new XElement(Ns + "sz", new XAttribute("val", 28)),
                 new XElement(Ns + "color", new XAttribute("rgb", "FF000000")),
                 new XElement(Ns + "name", new XAttribute("val", "Arial"))));
             fonts.SetAttributeValue("count", fonts.Elements().Count());
@@ -1536,10 +1597,10 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
             xfs.SetAttributeValue("count", xfs.Elements().Count());
             Write(archive, Styles, styles);
             Write(archive, NarrowSheet, Document("worksheet", $"""
-                <cols><col min="2" max="2" width="11" customWidth="1"/></cols>
+                <cols><col min="2" max="2" width="35.36" customWidth="1"/></cols>
                 <sheetData>
                   <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>金额</v></c></row>
-                  <row r="2"><c r="A2" t="str"><v>甲</v></c><c r="B2" s="{largeStyle}"><v>-99999999.99</v></c></row>
+                  <row r="2"><c r="A2" t="str"><v>甲</v></c><c r="B2" s="{largeStyle}"><v>1234567890123</v></c></row>
                 </sheetData>
                 """));
         }
@@ -1550,7 +1611,7 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         using var zip = ZipFile.OpenRead(output);
         var column = Assert.Single(Read(zip, NarrowSheet).Root!.Element(Ns + "cols")!.Elements(Ns + "col"),
             node => (int)node.Attribute("min")! <= 2 && (int)node.Attribute("max")! >= 2);
-        Assert.True(double.Parse(Attr(column, "width")!, System.Globalization.CultureInfo.InvariantCulture) >= 25);
+        Assert.InRange((double)column.Attribute("width")!, 60, 255);
     }
 
     [Fact]

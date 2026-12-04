@@ -28,6 +28,18 @@ public sealed class A4PageLayoutAnalyzerTests
     }
 
     [Theory]
+    [InlineData(75, 75)]
+    [InlineData(300, 255)]
+    public void 列宽保护允许大字号所需宽度并遵守表格上限(double required, double expected)
+    {
+        var sheet = Worksheet("""<cols><col min="2" max="2" width="35.36"/></cols><sheetData/>""");
+
+        Assert.Equal(1, new ColumnWidthProtector().Widen(sheet, new Dictionary<int, double> { [2] = required }));
+        var column = Assert.Single(sheet.Descendants(Ns + "col"));
+        Assert.Equal(expected, (double)column.Attribute("width")!);
+    }
+
+    [Theory]
     [InlineData(4, 13.4, 30, PageOrientation.Portrait, 1)]
     [InlineData(4, 13.4, 100, PageOrientation.Portrait, 0)]
     [InlineData(1, 130.162, 20, PageOrientation.Portrait, 1)]

@@ -12,7 +12,7 @@ public sealed class ColumnWidthProtector
 {
     private static readonly XNamespace Ns = OpenXmlPackageHelper.SpreadsheetNs;
     private const double DefaultColumnWidth = 8.43;
-    private const double MaxColumnWidth = 60;
+    private const double MaxColumnWidth = 255;
 
     public int Widen(XDocument worksheetDoc, IReadOnlyDictionary<int, double> requiredWidths)
     {
@@ -146,5 +146,5 @@ public sealed class ColumnWidthProtector
         width.ToString("0.##", CultureInfo.InvariantCulture);
 
     private static double? ClampWidth(double? width) =>
-        width is > 0 ? Math.Min(width.Value, 255) : null;
+        width is > 0 ? Math.Min(width.Value, MaxColumnWidth) : null;
 }

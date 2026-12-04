@@ -1,5 +1,4 @@
 using System.IO.Compression;
-using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
 namespace Excel数值格式批处理器.Core.OpenXml;
@@ -13,19 +12,16 @@ public sealed class StylesheetRewriter
         "rFont charset family b i strike outline shadow condense extend color sz u vertAlign scheme"
             .Split(' ').Select(Ns.GetName).ToArray();
 
-    private static readonly Regex NumberFormatColorToken = new(
-        """\[(?:black|blue|cyan|green|magenta|red|white|yellow|color\d{1,2}|黑色|蓝色|青色|绿色|洋红色?|红色|白色|黄色|颜色\d{1,2})\]""",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
     public StylesheetRewriteStats RewriteGlobalStyle(XDocument stylesDoc, XDocument? sharedStringsDoc,
         CancellationToken cancellationToken = default)
     {
         // 出报告只统一已有边框，不新增任何边线。
-        return RewriteGlobalStyle(stylesDoc, sharedStringsDoc, rewriteBorders: true, cancellationToken);
+        return RewriteGlobalStyle(stylesDoc, sharedStringsDoc, rewriteBorders: true,
+            preserveNumberFormats: false, cancellationToken);
     }
 
     internal StylesheetRewriteStats RewriteGlobalStyle(XDocument stylesDoc, XDocument? sharedStringsDoc,
-        bool rewriteBorders, CancellationToken cancellationToken)
+        bool rewriteBorders, bool preserveNumberFormats, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var styles = stylesDoc.Root!;
@@ -40,19 +36,22 @@ public sealed class StylesheetRewriter
 
         fonts?.SetAttributeValue("count", fontsUpdated);
 
-        // 普通自定义数字格式也要剥离颜色标记，同时保留日期、百分比、缩放和隐藏区段等全部非颜色语义。
-        foreach (var numberFormat in styles.Element(Ns + "numFmts")?.Elements(Ns + "numFmt") ?? [])
+        // 依赖显示格式的公式可能读取数字格式中的颜色标记。
+        if (!preserveNumberFormats)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if ((string?)numberFormat.Attribute("formatCode") is not { } formatCode)
+            foreach (var numberFormat in styles.Elements(Ns + "numFmts").Elements(Ns + "numFmt"))
             {
-                continue;
-            }
+                cancellationToken.ThrowIfCancellationRequested();
+                if ((string?)numberFormat.Attribute("formatCode") is not { } formatCode)
+                {
+                    continue;
+                }
 
-            var cleaned = NumberFormatColorToken.Replace(formatCode, "");
-            if (!string.Equals(cleaned, formatCode, StringComparison.Ordinal))
-            {
-                numberFormat.SetAttributeValue("formatCode", cleaned.Length == 0 ? "General" : cleaned);
+                var cleaned = ExcelFormattingRules.NumberFormatColorToken.Replace(formatCode, "");
+                if (!string.Equals(cleaned, formatCode, StringComparison.Ordinal))
+                {
+                    numberFormat.SetAttributeValue("formatCode", cleaned.Length == 0 ? "General" : cleaned);
+                }
             }
         }
 
@@ -101,17 +100,19 @@ public sealed class StylesheetRewriter
         {
             cancellationToken.ThrowIfCancellationRequested();
             dxf.Elements(Ns + "fill").Remove();
-            foreach (var numberFormat in dxf.Elements(Ns + "numFmt").ToList())
+            if (!preserveNumberFormats)
             {
-                // 只剥离颜色标签，保留百分比、日期、单位缩放和 ;;; 等隐藏语义。
-                var cleaned = NumberFormatColorToken.Replace((string?)numberFormat.Attribute("formatCode") ?? "", "");
-                if (cleaned.Trim().Length == 0)
+                foreach (var numberFormat in dxf.Elements(Ns + "numFmt").ToList())
                 {
-                    numberFormat.Remove();
-                    continue;
-                }
+                    var cleaned = ExcelFormattingRules.NumberFormatColorToken.Replace((string?)numberFormat.Attribute("formatCode") ?? "", "");
+                    if (cleaned.Trim().Length == 0)
+                    {
+                        numberFormat.Remove();
+                        continue;
+                    }
 
-                numberFormat.SetAttributeValue("formatCode", cleaned);
+                    numberFormat.SetAttributeValue("formatCode", cleaned);
+                }
             }
 
             if (dxf.Element(Ns + "font") is { } font)

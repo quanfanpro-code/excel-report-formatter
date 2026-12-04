@@ -279,16 +279,15 @@ public sealed class NumberFormatRewriter
             var text = percentage
                 ? (value * 100).ToString("0.00", CultureInfo.InvariantCulture) + "%"
                 : value.ToString("#,##0.00;-#,##0.00", CultureInfo.InvariantCulture);
-            // 新罗马 10 号数字比默认字体略窄，按 0.95 折算并预留 2.5 个字符安全余量；
-            // 同时计入缩进和大字号缩放，避免 24 号等大字金额仍显示为井号。
-            width = Math.Clamp((text.Length * 0.95 + 2.5 + ReadIndent(style, parentStyles))
-                * ReadFontScale(style, parentStyles, stylesRoot), 9, 60);
+            // 预留三个字符宽度，容纳粗体、分隔符及显示余量。
+            width = Math.Max(9, (text.Length * 0.95 + 3 + ReadIndent(style, parentStyles))
+                * ReadFontScale(style, parentStyles, stylesRoot));
         }
         else if (cell.Element(Ns + "f") is not null)
         {
             // 公式尚无缓存值时无法按实际结果估算，按足以容纳常见九到十一位千分位金额的保守宽度预留。
             var baseWidth = percentage ? 10d : 16.5d;
-            width = Math.Clamp((baseWidth + ReadIndent(style, parentStyles)) * ReadFontScale(style, parentStyles, stylesRoot), 9, 60);
+            width = Math.Max(9, (baseWidth + ReadIndent(style, parentStyles)) * ReadFontScale(style, parentStyles, stylesRoot));
         }
         else
         {
@@ -323,7 +322,7 @@ public sealed class NumberFormatRewriter
 
         var font = stylesRoot.Element(Ns + "fonts")?.Elements(Ns + "font").ElementAtOrDefault(fontId ?? 0);
         var size = (double?)font?.Element(Ns + "sz")?.Attribute("val") ?? 11;
-        return Math.Clamp(size / 11d, 0.85d, 2d);
+        return Math.Max(0.85d, size / 10d);
     }
 
     private static bool IsNumeric(XElement cell) =>
@@ -332,7 +331,7 @@ public sealed class NumberFormatRewriter
             || (double.TryParse((string?)cell.Element(Ns + "v"), NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
                 && double.IsFinite(value)));
 
-    private static int GetEffectiveNumberFormat(XElement style, XElement[] parents)
+    internal static int GetEffectiveNumberFormat(XElement style, XElement[] parents)
     {
         var id = (int?)style.Attribute("numFmtId");
         if ((id is null || (bool?)style.Attribute("applyNumberFormat") == false)

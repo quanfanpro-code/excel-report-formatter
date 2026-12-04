@@ -32,7 +32,8 @@ public static class OpenXmlPackageHelper
         "检测到工作簿核心结构位于特殊兼容分支，为避免损坏文件已自动跳过；建议在 Excel 中另存为标准工作簿后再处理";
 
     private static readonly Regex CellFunctionCall = new(
-        @"\bCELL\s*\(", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        """(?<call>\bCELL\s*\()|"(?:[^"]|"")*"|'(?:[^']|'')*'""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private static readonly Uri PackageUri = new("https://package.invalid/");
 
@@ -359,39 +360,12 @@ public static class OpenXmlPackageHelper
         worksheetRoot.Descendants(SpreadsheetNs + "f")
             .Any(formula => ContainsFormatDependentFormulaText(formula.Value));
 
-    internal static bool ContainsFormatDependentFormulaText(string? formula)
-    {
-        if (string.IsNullOrEmpty(formula))
-        {
-            return false;
-        }
+    internal static bool ContainsFormatDependentDefinedName(XElement workbookRoot) =>
+        workbookRoot.Descendants(SpreadsheetNs + "definedNames").Elements(SpreadsheetNs + "definedName")
+            .Any(name => ContainsFormatDependentFormulaText(name.Value));
 
-        // 先剔除双引号内的普通文字，避免把 =\"CELL(\" 这类字符串误判为函数调用。
-        var builder = new StringBuilder(formula.Length);
-        var inString = false;
-        for (var i = 0; i < formula.Length; i++)
-        {
-            var character = formula[i];
-            if (character == '"')
-            {
-                if (inString && i + 1 < formula.Length && formula[i + 1] == '"')
-                {
-                    i++;
-                    continue;
-                }
-
-                inString = !inString;
-                continue;
-            }
-
-            if (!inString)
-            {
-                builder.Append(character);
-            }
-        }
-
-        return CellFunctionCall.IsMatch(builder.ToString());
-    }
+    internal static bool ContainsFormatDependentFormulaText(string? formula) =>
+        !string.IsNullOrEmpty(formula) && CellFunctionCall.Matches(formula).Any(match => match.Groups["call"].Success);
 
     /// <summary>按行属性或首个带地址的单元格推断行号；缺省时顺延上一行。</summary>
     internal static int ResolveRowIndex(XElement row, int previousRow)

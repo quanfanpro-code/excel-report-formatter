@@ -186,6 +186,13 @@ public sealed class ExcelWorkbookFormatter
         var workbookPath = OpenXmlPackageHelper.ResolveWorkbookPartPath(archive);
         var workbook = OpenXmlPackageHelper.LoadXmlEntry(archive, workbookPath);
         var sheets = OpenXmlPackageHelper.ReadWorksheetParts(archive);
+        var loadedWorksheets = sheets.Select(part =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return (Part: part, Document: OpenXmlPackageHelper.LoadXmlEntry(archive, part.EntryPath));
+        }).ToArray();
+        var containsFormatDependentFormula = OpenXmlPackageHelper.ContainsFormatDependentDefinedName(workbook.Root!)
+            || loadedWorksheets.Any(item => OpenXmlPackageHelper.ContainsFormatDependentFormula(item.Document.Root!));
         var stylesPath = OpenXmlPackageHelper.EnsureStylesPart(archive);
         var styles = OpenXmlPackageHelper.LoadXmlEntry(archive, stylesPath);
         var sharedStringsPath = OpenXmlPackageHelper.FindWorkbookRelationshipTarget(archive, "/sharedStrings")
@@ -195,9 +202,8 @@ public sealed class ExcelWorkbookFormatter
             : OpenXmlPackageHelper.LoadXmlEntry(archive, sharedStringsPath);
         var sharedStrings = StylesheetRewriter.ReadSharedStringValues(sharedStringsDoc?.Root, cancellationToken);
         var styleRewriter = new StylesheetRewriter();
-        var styleStats = ExcelFormattingRules.IncludesBorderUniform(modes)
-            ? styleRewriter.RewriteGlobalStyle(styles, sharedStringsDoc, cancellationToken)
-            : styleRewriter.RewriteGlobalStyle(styles, sharedStringsDoc, rewriteBorders: false, cancellationToken);
+        var styleStats = styleRewriter.RewriteGlobalStyle(styles, sharedStringsDoc,
+            ExcelFormattingRules.IncludesBorderUniform(modes), containsFormatDependentFormula, cancellationToken);
         StylesheetRewriter.ClearTableBanding(archive, cancellationToken);
 
         var columnAnalyzer = new HeaderAndColumnAnalyzer();
@@ -207,8 +213,6 @@ public sealed class ExcelWorkbookFormatter
         var layoutRewriter = new PrintLayoutRewriter();
         var formatNumbers = ExcelFormattingRules.IncludesNumberFormat(modes);
         var precisionAsDisplayed = OpenXmlPackageHelper.IsPrecisionAsDisplayed(workbook.Root!);
-        var containsFormatDependentFormula = sheets.Any(part =>
-            OpenXmlPackageHelper.ContainsFormatDependentFormula(OpenXmlPackageHelper.LoadXmlEntry(archive, part.EntryPath).Root!));
         var preserveNumberFormats = formatNumbers && (precisionAsDisplayed || containsFormatDependentFormula);
         var warnings = new List<string>();
         if (formatNumbers && precisionAsDisplayed)
@@ -222,12 +226,9 @@ public sealed class ExcelWorkbookFormatter
         }
 
         var formatted = 0;
-        var loadedWorksheets = new List<(string EntryPath, XDocument Document)>(sheets.Count);
-        foreach (var part in sheets)
+        foreach (var (part, worksheet) in loadedWorksheets)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var worksheet = OpenXmlPackageHelper.LoadXmlEntry(archive, part.EntryPath);
-            loadedWorksheets.Add((part.EntryPath, worksheet));
             StylesheetRewriter.StripVisualColorRules(worksheet.Root!, cancellationToken);
             if (part.State != "visible")
             {
@@ -259,10 +260,10 @@ public sealed class ExcelWorkbookFormatter
         var allDocs = loadedWorksheets.Select(item => item.Document).ToArray();
         NumberFormatRewriter.CompactCellFormats(styles, allDocs, cancellationToken);
 
-        foreach (var (entryPath, worksheet) in loadedWorksheets)
+        foreach (var (part, worksheet) in loadedWorksheets)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            OpenXmlPackageHelper.SaveXmlEntry(archive, entryPath, worksheet);
+            OpenXmlPackageHelper.SaveXmlEntry(archive, part.EntryPath, worksheet);
         }
 
         cancellationToken.ThrowIfCancellationRequested();

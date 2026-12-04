@@ -49,6 +49,13 @@ public static class ExcelFormattingRules
         """(?<lit>"[^"]*[%％][^"]*"|\\%|％)""",
         RegexOptions.CultureInvariant);
 
+    private const string ColorNames = "black|blue|cyan|green|magenta|red|white|yellow|color\\d{1,2}|黑色|蓝色|青色|绿色|洋红色?|红色|白色|黄色|颜色\\d{1,2}";
+    internal static readonly Regex NumberFormatColorToken = new(
+        $"""\[(?:{ColorNames})\]""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex EmptyNumberFormatSection = new(
+        $"""\A(?:\s|"[\s]*"|_.|(?:\\|\*)\s|\[(?:{ColorNames}|[<>=][^\]]*)\])*\z""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     public static string GetTargetNumberFormat() => "#,##0.00;-#,##0.00";
     public static string GetTargetPercentageFormat() => "0.00%";
     public static string GetTargetChineseFontName() => "宋体";
@@ -203,8 +210,7 @@ public static class ExcelFormattingRules
     }
 
     /// <summary>
-    /// 识别刻意隐藏数值的格式，例如 ;;;、;、;;、空引号或去色后各数值区段均无数字占位符的格式。
-    /// 这类格式必须原样保留，绝不能覆盖为金额格式而把原本隐藏的数值暴露出来。
+    /// 保护正数或负数留空的格式，以及原本就不显示数字的格式。
     /// </summary>
     public static bool IsHiddenNumberFormat(string? numberFormat)
     {
@@ -213,23 +219,16 @@ public static class ExcelFormattingRules
             return false;
         }
 
-        var trimmed = numberFormat.Trim();
-        if (trimmed.Equals("General", StringComparison.OrdinalIgnoreCase) || IsDateNumberFormat(trimmed))
+        var sections = SplitFormatSections(numberFormat).ToArray();
+        if (sections.Length > 1
+            && (EmptyNumberFormatSection.IsMatch(sections[0]) || EmptyNumberFormatSection.IsMatch(sections[1])))
         {
-            return false;
+            return true;
         }
 
-        var hasSection = false;
-        foreach (var section in SplitFormatSections(numberFormat))
-        {
-            hasSection = true;
-            if (ContainsDigitPlaceholder(section))
-            {
-                return false;
-            }
-        }
-
-        return hasSection;
+        return !numberFormat.Trim().Equals("General", StringComparison.OrdinalIgnoreCase)
+            && !IsDateNumberFormat(numberFormat)
+            && !sections.Any(ContainsDigitPlaceholder);
     }
 
     /// <summary>列头明确表达金额含义时返回 true，用于压过“最左列递增整数=序号”的启发式。</summary>
@@ -279,7 +278,7 @@ public static class ExcelFormattingRules
         for (var i = 0; i < formatCode.Length; i++)
         {
             var character = formatCode[i];
-            if (character == '\\')
+            if (character == '\\' || (!inQuote && !inBracket && character is '_' or '*'))
             {
                 i++;
                 continue;

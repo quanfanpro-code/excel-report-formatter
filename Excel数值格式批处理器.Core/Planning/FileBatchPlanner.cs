@@ -6,6 +6,7 @@ public sealed class FileBatchPlanner
 {
     // 为 Windows 单段文件名预留安全余量，避免 253 字符源名加后缀后落盘失败。
     private const int MaxOutputFileNameLength = 250;
+    private const string FormattedMarker = "_已排版";
 
     public IReadOnlyList<PlannedFileOperation> Plan(BatchRequest request)
     {
@@ -226,20 +227,14 @@ public sealed class FileBatchPlanner
         return canonicalOutput;
     }
 
-    internal static bool IsFormattedOutputName(string path)
-    {
-        var name = Path.GetFileNameWithoutExtension(path);
-        const string marker = "_已排版";
-        var index = name.LastIndexOf(marker, StringComparison.Ordinal);
-        if (index <= 0)
-        {
-            return false;
-        }
+    internal static bool IsFormattedOutputName(string path) =>
+        FindFormattedSuffixIndex(Path.GetFileNameWithoutExtension(path)) > 0;
 
-        var suffix = name[(index + marker.Length)..];
-        return suffix.Length == 0
-            || Regex.IsMatch(suffix, @"^\s*\(\d+\)$", RegexOptions.CultureInvariant)
-            || Regex.IsMatch(suffix, @"^_\d+$", RegexOptions.CultureInvariant);
+    private static int FindFormattedSuffixIndex(string name)
+    {
+        var index = name.LastIndexOf(FormattedMarker, StringComparison.Ordinal);
+        return index > 0 && Regex.IsMatch(name[(index + FormattedMarker.Length)..],
+            @"^(?:\s*\(\d+\)|_\d+)*$", RegexOptions.CultureInvariant) ? index : -1;
     }
 
     private static string EnsureTrailingSeparator(string path) =>
@@ -256,7 +251,7 @@ public sealed class FileBatchPlanner
     private static string WithFormattedSuffix(string path) =>
         IsFormattedOutputName(path)
             ? WithFileNameSuffix(path, "_2")
-            : WithFileNameSuffix(path, "_已排版");
+            : WithFileNameSuffix(path, FormattedMarker);
 
     private static string ResolveDuplicateOutputPath(string proposedPath, HashSet<string> sourcePaths, HashSet<string> usedOutputPaths)
     {
@@ -266,9 +261,10 @@ public sealed class FileBatchPlanner
             return proposedPath;
         }
 
+        var isFormatted = IsFormattedOutputName(proposedPath);
         for (var index = 2; ; index++)
         {
-            var candidate = WithFileNameSuffix(proposedPath, $" ({index})");
+            var candidate = WithFileNameSuffix(proposedPath, isFormatted ? $"_{index}" : $" ({index})");
             var canonicalCandidate = ResolveCanonicalPath(candidate);
             if (!sourcePaths.Contains(canonicalCandidate) && !File.Exists(canonicalCandidate) && usedOutputPaths.Add(canonicalCandidate))
             {
@@ -282,6 +278,15 @@ public sealed class FileBatchPlanner
         var directory = Path.GetDirectoryName(path) ?? string.Empty;
         var extension = Path.GetExtension(path);
         var name = Path.GetFileNameWithoutExtension(path);
+        var markerIndex = FindFormattedSuffixIndex(name);
+        if (markerIndex > 0)
+        {
+            var existingSuffix = name[markerIndex..];
+            suffix = existingSuffix.Length + suffix.Length + extension.Length < MaxOutputFileNameLength
+                ? existingSuffix + suffix : FormattedMarker + suffix;
+            name = name[..markerIndex];
+        }
+
         var budget = Math.Max(1, MaxOutputFileNameLength - suffix.Length - extension.Length);
         if (name.Length > budget)
         {
