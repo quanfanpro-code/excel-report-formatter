@@ -1,0 +1,128 @@
+using System.Globalization;
+using System.Xml.Linq;
+using Excel数值格式批处理器.Core.OpenXml;
+
+namespace Excel数值格式批处理器.Core.Analysis;
+
+public sealed class A4PageLayoutAnalyzer
+{
+    private static readonly XNamespace Ns = OpenXmlPackageHelper.SpreadsheetNs;
+    private const double PortraitUsableWidth = 510.24;
+    private const double PortraitUsableHeight = 700.16;
+    private const double LandscapeUsableWidth = 756.85;
+    private const double LandscapeUsableHeight = 453.55;
+
+    public A4PagePlan Analyze(string sheetName, XDocument worksheetDoc, IReadOnlyList<string> sharedStrings,
+        ColumnAnalysisResult columnAnalysis, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var bounds = columnAnalysis.Bounds;
+        if (bounds.IsEmpty)
+        {
+            return new A4PagePlan(PageOrientation.Portrait, 1, 0, 0, 0, PortraitUsableWidth, null, null);
+        }
+
+        var sheet = worksheetDoc.Root!;
+        var explicitWidths = ReadColumnWidths(sheet, bounds, cancellationToken);
+        var estimatedWidths = new double[explicitWidths.Length];
+        var sheetFormat = sheet.Element(Ns + "sheetFormatPr");
+        var defaultHeight = (double?)sheetFormat?.Attribute("defaultRowHeight") ?? 15;
+        var implicitHeight = (bool?)sheetFormat?.Attribute("zeroHeight") == true ? 0 : defaultHeight;
+        var height = (bounds.MaxRow - bounds.MinRow + 1) * implicitHeight;
+        var rowIndex = 0;
+        foreach (var row in sheet.Element(Ns + "sheetData")?.Elements(Ns + "row") ?? [])
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var firstAddress = (string?)row.Element(Ns + "c")?.Attribute("r");
+            rowIndex = (int?)row.Attribute("r") ?? (firstAddress is null
+                ? rowIndex + 1 : OpenXmlPackageHelper.ParseCellReference(firstAddress).Row);
+            if (rowIndex < bounds.MinRow || rowIndex > bounds.MaxRow)
+            {
+                continue;
+            }
+
+            height += (IsHidden(row) ? 0 : (double?)row.Attribute("ht") ?? defaultHeight) - implicitHeight;
+            var column = 0;
+            foreach (var cell in row.Elements(Ns + "c"))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                column = (string?)cell.Attribute("r") is { } address
+                    ? OpenXmlPackageHelper.ParseCellReference(address).Column : column + 1;
+                if (column >= bounds.MinColumn && column <= bounds.MaxColumn && explicitWidths[column] is null)
+                {
+                    var text = ReadDisplayText(cell, sharedStrings);
+                    var width = 2;
+                    foreach (var rune in text.EnumerateRunes())
+                    {
+                        width += rune.Value is (>= 0x2E80 and <= 0xA4CF) or (>= 0xAC00 and <= 0xD7AF)
+                            or (>= 0xF900 and <= 0xFAFF) or (>= 0xFF01 and <= 0xFF60)
+                            or (>= 0xFFE0 and <= 0xFFE6) or (>= 0x20000 and <= 0x323AF) ? 2 : 1;
+                        if (width >= 50)
+                        {
+                            break;
+                        }
+                    }
+
+                    estimatedWidths[column] = Math.Max(estimatedWidths[column], Math.Clamp(width, 9, 50));
+                }
+            }
+        }
+
+        var widthInCharacters = 0d;
+        for (var column = bounds.MinColumn; column <= bounds.MaxColumn; column++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            widthInCharacters += explicitWidths[column] ?? Math.Max(estimatedWidths[column], 9);
+        }
+
+        var contentWidth = widthInCharacters * 5.6;
+        var scaleWidth = Math.Max(contentWidth, 1);
+        var portraitRatio = PortraitUsableWidth / scaleWidth;
+        var portrait = portraitRatio >= ExcelFormattingRules.PortraitScaleThreshold;
+        var usableWidth = portrait ? PortraitUsableWidth : LandscapeUsableWidth;
+        var usableHeight = portrait ? PortraitUsableHeight : LandscapeUsableHeight;
+        var effectiveScale = Math.Min(1, usableWidth / scaleWidth);
+        var fitHeight = height * effectiveScale <= usableHeight * ExcelFormattingRules.SinglePageHeightTolerance ? 1 : 0;
+
+        var start = OpenXmlPackageHelper.IndexToColumnName(bounds.MinColumn);
+        var end = OpenXmlPackageHelper.IndexToColumnName(bounds.MaxColumn);
+        var prefix = OpenXmlPackageHelper.FormatSheetPrefix(sheetName);
+        return new A4PagePlan(portrait ? PageOrientation.Portrait : PageOrientation.Landscape, 1, fitHeight,
+            contentWidth, height, portraitRatio, FormattableString.Invariant($"{prefix}!${start}${bounds.MinRow}:${end}${bounds.MaxRow}"),
+            columnAnalysis.HeaderEndRow > 0 ? FormattableString.Invariant($"{prefix}!$1:${columnAnalysis.HeaderEndRow}") : null);
+    }
+
+    private static double?[] ReadColumnWidths(XElement sheet, SheetBounds bounds, CancellationToken cancellationToken)
+    {
+        var widths = new double?[bounds.MaxColumn + 1];
+        foreach (var col in sheet.Elements(Ns + "cols").Elements(Ns + "col"))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var min = Math.Max((int)col.Attribute("min")!, bounds.MinColumn);
+            var max = Math.Min((int)col.Attribute("max")!, bounds.MaxColumn);
+            var width = (double?)col.Attribute("width");
+            var explicitWidth = IsHidden(col) ? 0 : width > 0 ? Math.Min(width.Value, 255) : (double?)null;
+            for (var column = min; column <= max; column++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                widths[column] = explicitWidth;
+            }
+        }
+
+        return widths;
+    }
+
+    private static bool IsHidden(XElement element) => (bool?)element.Attribute("hidden") == true;
+
+    private static string ReadDisplayText(XElement cell, IReadOnlyList<string> sharedStrings)
+    {
+        var value = (string?)cell.Element(Ns + "v") ?? "";
+        return (string?)cell.Attribute("t") switch
+        {
+            "inlineStr" => OpenXmlPackageHelper.ReadRichText(cell.Element(Ns + "is")),
+            "s" => int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var index)
+                && index < sharedStrings.Count ? sharedStrings[index] : "",
+            _ => value
+        };
+    }
+}

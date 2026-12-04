@@ -1,0 +1,465 @@
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Xml.Linq;
+using Excel数值格式批处理器.Core;
+using Excel数值格式批处理器.Core.OpenXml;
+
+namespace Excel数值格式批处理器.Tests;
+
+public sealed class WorkbookFormattingIntegrationTests : IDisposable
+{
+    private static readonly XNamespace Ns = OpenXmlPackageHelper.SpreadsheetNs;
+    private static readonly XNamespace Drawing = OpenXmlPackageHelper.DrawingNs;
+    private static readonly XNamespace Rel = OpenXmlPackageHelper.RelNs;
+    private static readonly XNamespace PackageRel = OpenXmlPackageHelper.PackageRelNs;
+    private const ProcessingMode FullMode = ProcessingMode.NumberFormat | ProcessingMode.BorderUniform;
+    private const BorderUniformMode BorderMode = BorderUniformMode.ExistingBordersOnly;
+    private const string Workbook = "xl/workbook.xml";
+    private const string Styles = "xl/styles.xml";
+    private const string Shared = "xl/sharedStrings.xml";
+    private const string NarrowSheet = "xl/worksheets/sheet1.xml";
+    private const string WideSheet = "xl/worksheets/sheet2.xml";
+    private const string HiddenSheet = "xl/worksheets/sheet3.xml";
+    private const string Theme = "xl/theme/theme1.xml";
+
+    private readonly string directory = Directory.CreateTempSubdirectory("Excel排版测试-").FullName;
+
+    [Fact]
+    public void 多表排版后保全业务数据并按宽窄分别打印()
+    {
+        var source = MakeWorkbook();
+        var output = Path.Combine(directory, "出报告.xlsx");
+        var originalHash = SHA256.HashData(File.ReadAllBytes(source));
+
+        var result = new ExcelWorkbookFormatter().FormatFile(source, output, FullMode, BorderMode);
+
+        Assert.Equal(3, result.SheetCount);
+        Assert.True(result.FormattedCellCount > 0);
+        Assert.True(result.BorderTouchedCount > 0);
+        Assert.Equal(originalHash, SHA256.HashData(File.ReadAllBytes(source)));
+        new WorkbookIntegrityValidator().Validate(source, output);
+        Assert.Empty(TemporaryFiles());
+
+        using var original = ZipFile.OpenRead(source);
+        using var finished = ZipFile.OpenRead(output);
+        var theme = Read(finished, Theme);
+        Assert.All(theme.Descendants(Drawing + "latin"), node => Assert.Equal("Times New Roman", Attr(node, "typeface")));
+        Assert.All(theme.Descendants(Drawing + "ea"), node => Assert.Equal("宋体", Attr(node, "typeface")));
+        var styles = Read(finished, Styles);
+        Assert.Equal(["none", "gray125"], styles.Descendants(Ns + "patternFill").Select(fill => Attr(fill, "patternType")));
+        Assert.All(styles.Descendants(Ns + "xf"), xf => Assert.Equal("0", Attr(xf, "fillId")));
+        Assert.All(styles.Descendants(Ns + "fonts").Elements(Ns + "font"), font =>
+        {
+            Assert.Equal("Times New Roman", Attr(font.Element(Ns + "name")!, "val"));
+            Assert.Equal("FF000000", Attr(font.Element(Ns + "color")!, "rgb"));
+        });
+        var border = styles.Descendants(Ns + "bottom").Single(node => node.Attribute("style") is not null);
+        Assert.Equal("thin", Attr(border, "style"));
+        Assert.Equal("FF000000", Attr(border.Element(Ns + "color")!, "rgb"));
+
+        var narrow = Read(finished, NarrowSheet);
+        Assert.Equal("0", Attr(Cell(narrow, "A4"), "s"));
+        Assert.Equal("0", Attr(Cell(narrow, "B4"), "s"));
+        Assert.Equal("14", CellFormat(narrow, styles, "C4").Format);
+        Assert.Equal(("10", "right"), CellFormat(narrow, styles, "D4"));
+        var currency = Assert.Single(styles.Descendants(Ns + "numFmt"));
+        Assert.Equal("#,##0.00;-#,##0.00", Attr(currency, "formatCode"));
+        Assert.Equal((Attr(currency, "numFmtId"), "right"), CellFormat(narrow, styles, "E4"));
+        Assert.Equal("0", Cell(narrow, "E5").Element(Ns + "v")!.Value);
+        Assert.Equal("SUM(E4:E6)", Cell(narrow, "E7").Element(Ns + "f")!.Value);
+        CheckPrintSettings(narrow, "portrait");
+        var view = narrow.Descendants(Ns + "sheetView").Single();
+        Assert.Equal("1", Attr(view, "tabSelected"));
+        Assert.Contains(view.Elements(), child => child.Name == Ns + "pane");
+        Assert.Contains(view.Elements(), child => child.Name == Ns + "selection");
+        Assert.Equal(ExcelFormattingRules.DefaultFooterText, narrow.Descendants(Ns + "oddFooter").Single().Value);
+
+        var wide = Read(finished, WideSheet);
+        CheckPrintSettings(wide, "landscape");
+        Assert.Empty(wide.Descendants(Ns + "colBreaks"));
+        Assert.Equal("&C自定义页脚", wide.Descendants(Ns + "oddFooter").Single().Value);
+        Assert.Equal(["oddHeader", "oddFooter", "evenHeader"], wide.Descendants(Ns + "headerFooter").Single().Elements()
+            .Select(element => element.Name.LocalName));
+        Assert.True(XNode.DeepEquals(Read(original, HiddenSheet), Read(finished, HiddenSheet)));
+
+        var names = Read(finished, Workbook).Descendants(Ns + "definedName").ToArray();
+        Assert.Equal("'窄表'!$A$1:$E$7", FindName(names, "0", "_xlnm.Print_Area").Value);
+        Assert.Equal("'窄表'!$1:$3", FindName(names, "0", "_xlnm.Print_Titles").Value);
+        Assert.Equal("'宽表'!$A$2:$N$2", FindName(names, "1", "_xlnm.Print_Area").Value);
+        Assert.Equal("'内部'!$1:$1", FindName(names, "2", "_xlnm.Print_Titles").Value);
+        Assert.DoesNotContain(names, name => Attr(name, "localSheetId") == "2" && Attr(name, "name") == "_xlnm.Print_Area");
+    }
+
+    [Fact]
+    public void 新打印节点按规范顺序插入且补齐空白页脚()
+    {
+        var sheet = Document("worksheet", """
+            <sheetPr><outlinePr summaryBelow="0"/></sheetPr><dimension ref="A1"/><sheetData/>
+            <pageSetup scale="85"/><headerFooter differentOddEven="1">
+              <oddHeader>&amp;L原标题</oddHeader><evenHeader>&amp;L偶数页</evenHeader><firstFooter>&amp;L首页</firstFooter>
+            </headerFooter><rowBreaks/><colBreaks/><extLst/>
+            """);
+        var rewriter = new PrintLayoutRewriter();
+        var plan = new A4PagePlan(PageOrientation.Landscape, 1, 0, 820, 850, .62, "'表'!$A$1", "'表'!$1:$1");
+
+        rewriter.RewriteWorksheet(sheet, plan);
+
+        Assert.Equal(["sheetPr", "dimension", "sheetViews", "sheetData", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "extLst"],
+            sheet.Root!.Elements().Select(node => node.Name.LocalName));
+        Assert.Equal(["outlinePr", "pageSetUpPr"], sheet.Root.Element(Ns + "sheetPr")!.Elements().Select(node => node.Name.LocalName));
+        CheckPrintSettings(sheet, "landscape");
+        Assert.Equal("0", Attr(sheet.Root.Element(Ns + "pageSetup")!, "fitToHeight"));
+        Assert.Equal("0", Attr(sheet.Descendants(Ns + "sheetView").Single(), "workbookViewId"));
+        Assert.Equal(["oddHeader", "oddFooter", "evenHeader", "firstFooter"],
+            sheet.Root.Element(Ns + "headerFooter")!.Elements().Select(node => node.Name.LocalName));
+
+        var book = Document("workbook", "<sheets/><calcPr/>");
+        rewriter.EnsureDefinedNames(book, 1, plan);
+        rewriter.EnsureDefinedNames(book, 1, plan with { PrintAreaFormula = "'表'!$B$2" });
+        Assert.Equal(["sheets", "definedNames", "calcPr"], book.Root!.Elements().Select(node => node.Name.LocalName));
+        var names = book.Descendants(Ns + "definedName").ToArray();
+        Assert.Equal(2, names.Length);
+        Assert.Equal(plan.PrintAreaFormula, FindName(names, "1", "_xlnm.Print_Area").Value);
+    }
+
+    [Theory]
+    [InlineData("工作表顺序", "工作表")]
+    [InlineData("sheetId", "工作表")]
+    [InlineData("公式文本", "公式")]
+    [InlineData("公式类型", "公式")]
+    [InlineData("公式组索引", "公式")]
+    [InlineData("公式区域", "公式")]
+    [InlineData("公式缓存值", "单元格值")]
+    [InlineData("共享文字", "单元格值")]
+    [InlineData("数值类型", "单元格值")]
+    [InlineData("填充数量", "填充")]
+    [InlineData("字体索引", "fontId")]
+    [InlineData("填充索引", "fillId")]
+    [InlineData("边框索引", "borderId")]
+    [InlineData("空白单元格样式索引", "样式索引")]
+    [InlineData("无法解析", "XML")]
+    public void 完整性门禁拒绝改动数据或破坏结构(string change, string expectedMessage)
+    {
+        var source = MakeWorkbook();
+        var candidate = Path.Combine(directory, "校验候选.xlsx");
+        File.Copy(source, candidate);
+        Tamper(candidate, change);
+
+        var exception = Assert.Throws<InvalidOperationException>(() => new WorkbookIntegrityValidator().Validate(source, candidate));
+
+        Assert.Contains(expectedMessage, exception.Message);
+    }
+
+    [Fact]
+    public void 批处理中记录加密与坏包并继续处理正常文件()
+    {
+        var encrypted = Path.Combine(directory, "加密.xlsx");
+        File.WriteAllBytes(encrypted, [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        var invalid = Path.Combine(directory, "坏包.xlsx");
+        File.WriteAllText(invalid, "不是 Excel", Encoding.UTF8);
+        var output = Path.Combine(directory, "成品");
+        var operations = new[] { encrypted, invalid, MakeWorkbook() }
+            .Select(path => new PlannedFileOperation(path, Path.Combine(output, Path.GetFileName(path)))).ToArray();
+        var events = new ProgressLog();
+
+        var result = new ExcelWorkbookFormatter().RunBatch(operations, FullMode, BorderMode, events);
+
+        Assert.Equal(1, result.SuccessCount);
+        Assert.Equal(2, result.FailureCount);
+        Assert.Contains("加密", result.FailedMessages[0]);
+        Assert.Contains("有效的 .xlsx", result.FailedMessages[1]);
+        Assert.Equal([1, 2, 3], events.Events.Select(progress => progress.ProcessedCount));
+        Assert.All(events.Events, progress => Assert.Equal(3, progress.TotalCount));
+        Assert.Equal(operations[2].OutputPath, Assert.Single(Directory.GetFiles(output)));
+        Assert.Empty(TemporaryFiles());
+    }
+
+    [Fact]
+    public void 完整性门禁失败时保留旧成品并清理临时文件()
+    {
+        var source = MakeWorkbook();
+        Tamper(source, "字体索引");
+        var output = Path.Combine(directory, "既有成品.xlsx");
+        File.WriteAllBytes(output, [1, 2, 3]);
+
+        Assert.Throws<InvalidOperationException>(() => new ExcelWorkbookFormatter().FormatFile(source, output, FullMode, BorderMode));
+
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(output));
+        Assert.Empty(TemporaryFiles());
+    }
+
+    [Fact]
+    public void 拒绝原地覆盖并始终保留源文件()
+    {
+        var source = MakeWorkbook();
+        var original = File.ReadAllBytes(source);
+
+        Assert.Throws<InvalidOperationException>(() => new ExcelWorkbookFormatter().FormatFile(
+            source, Path.Combine(directory, ".", Path.GetFileName(source)), FullMode, BorderMode));
+
+        Assert.Equal(original, File.ReadAllBytes(source));
+        Assert.Empty(TemporaryFiles());
+    }
+
+    [Fact]
+    public void 处理中取消会清理临时文件并保留旧成品()
+    {
+        var source = MakeWorkbook(extraRows: 40_000);
+        var output = Path.Combine(directory, "既有成品.xlsx");
+        File.WriteAllBytes(output, [4, 5, 6]);
+        using var cancellation = new CancellationTokenSource();
+        using var watcher = new FileSystemWatcher(directory, "*.tmp.xlsx") { NotifyFilter = NotifyFilters.FileName };
+        watcher.Created += (_, _) => cancellation.Cancel();
+        watcher.EnableRaisingEvents = true;
+
+        Assert.ThrowsAny<OperationCanceledException>(() => new ExcelWorkbookFormatter().FormatFile(
+            source, output, FullMode, BorderMode, cancellation.Token));
+
+        Assert.True(cancellation.IsCancellationRequested);
+        Assert.Equal(new byte[] { 4, 5, 6 }, File.ReadAllBytes(output));
+        Assert.Empty(TemporaryFiles());
+    }
+
+    [Fact]
+    public void 原表没有窗口视图时为新建分页预览补上索引对应的工作簿视图()
+    {
+        var source = MakeWorkbook();
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            var book = Read(archive, Workbook);
+            book.Root!.Element(Ns + "bookViews")!.Remove();
+            Write(archive, Workbook, book);
+            var sheet = Read(archive, NarrowSheet);
+            sheet.Root!.Element(Ns + "sheetViews")!.Remove();
+            Write(archive, NarrowSheet, sheet);
+        }
+
+        var output = Path.Combine(directory, "分页视图.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode, BorderMode);
+
+        using var result = ZipFile.OpenRead(output);
+        Assert.Single(Read(result, Workbook).Descendants(Ns + "workbookView"));
+        Assert.Equal("0", Attr(Read(result, NarrowSheet).Descendants(Ns + "sheetView").Single(), "workbookViewId"));
+    }
+
+    [Fact]
+    public void 仅启用边框时保留原数值格式并清理内联富文本()
+    {
+        var source = MakeWorkbook();
+        var output = Path.Combine(directory, "仅边框.xlsx");
+
+        var result = new ExcelWorkbookFormatter().FormatFile(source, output, ProcessingMode.BorderUniform, BorderMode);
+
+        Assert.Equal(0, result.FormattedCellCount);
+        using var archive = ZipFile.OpenRead(output);
+        var sheet = Read(archive, NarrowSheet);
+        Assert.Equal("0", Attr(Cell(sheet, "E4"), "s"));
+        Assert.Equal("Times New Roman", Attr(sheet.Descendants(Ns + "rFont").Single(), "val"));
+    }
+
+    private string MakeWorkbook(int extraRows = 0)
+    {
+        var source = Path.Combine(directory, "原表.xlsx");
+        using var zip = ZipFile.Open(source, ZipArchiveMode.Create);
+        var overrides = new Dictionary<string, string>
+        {
+            [Workbook] = "spreadsheetml.sheet.main+xml", [Styles] = "spreadsheetml.styles+xml",
+            [Shared] = "spreadsheetml.sharedStrings+xml", [NarrowSheet] = "spreadsheetml.worksheet+xml",
+            [WideSheet] = "spreadsheetml.worksheet+xml", [HiddenSheet] = "spreadsheetml.worksheet+xml", [Theme] = "theme+xml"
+        };
+        XNamespace contentTypes = "http://schemas.openxmlformats.org/package/2006/content-types";
+        Write(zip, "[Content_Types].xml", new XDocument(new XElement(contentTypes + "Types",
+            new XElement(contentTypes + "Default", new XAttribute("Extension", "rels"),
+                new XAttribute("ContentType", "application/vnd.openxmlformats-package.relationships+xml")),
+            new XElement(contentTypes + "Default", new XAttribute("Extension", "xml"), new XAttribute("ContentType", "application/xml")),
+            overrides.Select(pair => new XElement(contentTypes + "Override", new XAttribute("PartName", "/" + pair.Key),
+                new XAttribute("ContentType", "application/vnd.openxmlformats-officedocument." + pair.Value))))));
+        Write(zip, "_rels/.rels", Relationships(("rId1", "officeDocument", Workbook)));
+        Write(zip, "xl/_rels/workbook.xml.rels", Relationships(
+            ("rId1", "worksheet", "worksheets/sheet1.xml"), ("rId2", "worksheet", "worksheets/sheet2.xml"),
+            ("rId3", "worksheet", "worksheets/sheet3.xml"), ("rId4", "styles", "styles.xml"),
+            ("rId5", "sharedStrings", "sharedStrings.xml"), ("rId6", "theme", "theme/theme1.xml")));
+        Write(zip, Workbook, Document("workbook", $"""
+            <bookViews><workbookView activeTab="0"/></bookViews>
+            <sheets xmlns:r="{Rel}"><sheet name="窄表" sheetId="1" r:id="rId1"/><sheet name="宽表" sheetId="2" r:id="rId2"/>
+              <sheet name="内部" sheetId="3" state="veryHidden" r:id="rId3"/></sheets>
+            <definedNames><definedName name="_xlnm.Print_Area" localSheetId="1">'宽表'!$A$2:$N$2</definedName>
+              <definedName name="_xlnm.Print_Titles" localSheetId="2">'内部'!$1:$1</definedName></definedNames><calcPr calcId="191029"/>
+            """));
+        Write(zip, Styles, Document("styleSheet", """
+            <fonts count="2"><font><sz val="11"/><color rgb="FFFF0000"/><name val="微软雅黑"/></font>
+              <font><b/><sz val="16"/><name val="Calibri"/><scheme val="major"/></font></fonts>
+            <fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>
+              <fill><patternFill patternType="solid"><fgColor rgb="FF003060"/></patternFill></fill>
+              <fill><patternFill patternType="solid"><fgColor rgb="FFEEF5FF"/></patternFill></fill></fills>
+            <borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border>
+              <border><left/><right/><top/><bottom style="thick"><color rgb="FF00FF00"/></bottom><diagonal/></border></borders>
+            <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+            <cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="3" borderId="1" xfId="0" applyFill="1"/>
+              <xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+              <xf numFmtId="9" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+              <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs>
+            <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+            """));
+        Write(zip, Shared, Document("sst", """
+            <si><r><rPr><b/><color rgb="FFFF0000"/></rPr><t>投资汇总表</t></r></si><si><t>合计</t></si>
+            """));
+        Write(zip, NarrowSheet, Document("worksheet", """
+            <dimension ref="A1:E7"/>
+            <sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane ySplit="3" topLeftCell="A4" activePane="bottomLeft" state="frozen"/>
+              <selection pane="bottomLeft" activeCell="A4" sqref="A4"/></sheetView></sheetViews>
+            <sheetFormatPr defaultRowHeight="15"/>
+            <cols><col min="1" max="5" width="13" customWidth="1"/></cols>
+            <sheetData>
+              <row r="1"><c r="A1" s="3" t="s"><v>0</v></c></row>
+              <row r="2"><c r="A2" s="3" t="inlineStr"><is><r><rPr><color rgb="FF0000FF"/></rPr><t>项目</t></r></is></c>
+                <c r="B2" t="inlineStr"><is><t>年度</t></is></c><c r="C2" t="inlineStr"><is><t>日期</t></is></c>
+                <c r="D2" t="inlineStr"><is><t>财务资料</t></is></c></row>
+              <row r="3"><c r="D3" t="inlineStr"><is><t>比例</t></is></c><c r="E3" t="inlineStr"><is><t>金额</t></is></c></row>
+              <row r="4"><c r="A4" s="0"><v>1</v></c><c r="B4" s="0"><v>2024</v></c><c r="C4" s="1"><v>45292</v></c><c r="D4" s="2"><v>0.1</v></c><c r="E4" s="0"><v>1200.5</v></c></row>
+              <row r="5"><c r="A5"><v>2</v></c><c r="E5"><v>0</v></c></row>
+              <row r="6"><c r="A6"><v>3</v></c><c r="E6"><v>39.5</v></c></row>
+              <row r="7"><c r="A7" t="s"><v>1</v></c><c r="D7" s="0"/><c r="E7"><f>SUM(E4:E6)</f><v>1240</v></c></row>
+            </sheetData><mergeCells count="5"><mergeCell ref="A1:E1"/><mergeCell ref="A2:A3"/><mergeCell ref="B2:B3"/>
+              <mergeCell ref="C2:C3"/><mergeCell ref="D2:E2"/></mergeCells>
+            """));
+        var wideRows = new StringBuilder("""<row r="2"><c r="A2"><v>11</v></c><c r="N2"><v>25</v></c></row>""");
+        for (var row = 3; row < extraRows + 3; row++)
+        {
+            wideRows.Append($"""<row r="{row}"><c r="A{row}"><v>{row}</v></c><c r="N{row}"><v>21</v></c></row>""");
+        }
+
+        Write(zip, WideSheet, Document("worksheet", $"""
+            <cols><col min="1" max="14" width="15" customWidth="1"/></cols><sheetData>{wideRows}</sheetData>
+            <headerFooter differentOddEven="1"><oddHeader>&amp;C宽表</oddHeader><oddFooter>&amp;C自定义页脚</oddFooter><evenHeader>&amp;C偶数页</evenHeader></headerFooter>
+            <colBreaks count="1" manualBreakCount="1"><brk id="7" min="0" max="1048575" man="1"/></colBreaks>
+            """));
+        Write(zip, HiddenSheet, Document("worksheet", """
+            <sheetData><row r="1"><c r="A1"><f>1+1</f><v>2</v></c></row></sheetData>
+            """));
+        Write(zip, Theme, MakeTheme());
+        return source;
+    }
+
+    private static XDocument MakeTheme()
+    {
+        var colors = "dk1 lt1 dk2 lt2 accent1 accent2 accent3 accent4 accent5 accent6 hlink folHlink".Split(' ');
+        XElement Solid() => new(Drawing + "solidFill", new XElement(Drawing + "schemeClr", new XAttribute("val", "phClr")));
+        XElement FontGroup(string name) => new(Drawing + name,
+            new XElement(Drawing + "latin", new XAttribute("typeface", "Calibri")),
+            new XElement(Drawing + "ea", new XAttribute("typeface", "微软雅黑")),
+            new XElement(Drawing + "cs", new XAttribute("typeface", "")));
+        return new XDocument(new XElement(Drawing + "theme", new XAttribute("name", "原主题"),
+            new XElement(Drawing + "themeElements",
+                new XElement(Drawing + "clrScheme", new XAttribute("name", "原色"),
+                    colors.Select(color => new XElement(Drawing + color, new XElement(Drawing + "srgbClr", new XAttribute("val", "000000"))))),
+                new XElement(Drawing + "fontScheme", new XAttribute("name", "原字体"), FontGroup("majorFont"), FontGroup("minorFont")),
+                new XElement(Drawing + "fmtScheme", new XAttribute("name", "原格式"),
+                    new XElement(Drawing + "fillStyleLst", Enumerable.Range(0, 3).Select(_ => Solid())),
+                    new XElement(Drawing + "lnStyleLst", Enumerable.Range(0, 3).Select(_ => new XElement(Drawing + "ln", Solid()))),
+                    new XElement(Drawing + "effectStyleLst", Enumerable.Range(0, 3).Select(_ =>
+                        new XElement(Drawing + "effectStyle", new XElement(Drawing + "effectLst")))),
+                    new XElement(Drawing + "bgFillStyleLst", Enumerable.Range(0, 3).Select(_ => Solid()))))));
+    }
+
+    private static void Tamper(string path, string change)
+    {
+        using var archive = ZipFile.Open(path, ZipArchiveMode.Update);
+        var part = change switch
+        {
+            "工作表顺序" or "sheetId" => Workbook,
+            "共享文字" => Shared,
+            "填充数量" or "字体索引" or "填充索引" or "边框索引" => Styles,
+            _ => NarrowSheet
+        };
+        if (change == "无法解析")
+        {
+            using var entry = archive.GetEntry(part)!.Open();
+            entry.SetLength(0);
+            entry.Write("<worksheet><"u8);
+            return;
+        }
+
+        var doc = Read(archive, part);
+        var formula = doc.Descendants(Ns + "f").FirstOrDefault();
+        var xf = doc.Root!.Element(Ns + "cellXfs")?.Element(Ns + "xf");
+        switch (change)
+        {
+            case "工作表顺序":
+                var sheets = doc.Root.Element(Ns + "sheets")!;
+                var last = sheets.Elements().Last();
+                last.Remove();
+                sheets.AddFirst(last);
+                break;
+            case "sheetId": doc.Descendants(Ns + "sheet").First().SetAttributeValue("sheetId", 91); break;
+            case "公式文本": formula!.Value = "SUM(E4:E5)"; break;
+            case "公式类型": formula!.SetAttributeValue("t", "array"); break;
+            case "公式组索引": formula!.SetAttributeValue("si", 3); break;
+            case "公式区域": formula!.SetAttributeValue("ref", "E7:E8"); break;
+            case "公式缓存值": Cell(doc, "E7").SetElementValue(Ns + "v", "99"); break;
+            case "共享文字": doc.Descendants(Ns + "t").First().Value = "改了"; break;
+            case "数值类型": Cell(doc, "A4").SetAttributeValue("t", "str"); break;
+            case "填充数量": doc.Root.Element(Ns + "fills")!.Elements().Skip(1).Remove(); break;
+            case "字体索引": xf!.SetAttributeValue("fontId", 999); break;
+            case "填充索引": xf!.SetAttributeValue("fillId", 999); break;
+            case "边框索引": xf!.SetAttributeValue("borderId", 999); break;
+            case "空白单元格样式索引": Cell(doc, "D7").SetAttributeValue("s", 999); break;
+        }
+
+        Write(archive, part, doc);
+    }
+
+    private static void CheckPrintSettings(XDocument sheet, string orientation)
+    {
+        var view = sheet.Descendants(Ns + "sheetView").Single();
+        Assert.Equal("0", Attr(view, "showZeros"));
+        Assert.Equal("pageBreakPreview", Attr(view, "view"));
+        Assert.Equal("1", Attr(sheet.Descendants(Ns + "pageSetUpPr").Single(), "fitToPage"));
+        var options = sheet.Root!.Element(Ns + "printOptions")!;
+        Assert.Equal("1", Attr(options, "horizontalCentered"));
+        Assert.Equal("0", Attr(options, "gridLines"));
+        var margins = sheet.Root.Element(Ns + "pageMargins")!;
+        Assert.Equal(["0.5906", "0.5906", "0.7874", "1.1811", "0.3150", "0.3150"],
+            new[] { "left", "right", "top", "bottom", "header", "footer" }.Select(name => Attr(margins, name)));
+        var setup = sheet.Root.Element(Ns + "pageSetup")!;
+        Assert.Equal("9", Attr(setup, "paperSize"));
+        Assert.Equal(orientation, Attr(setup, "orientation"));
+        Assert.Equal("1", Attr(setup, "fitToWidth"));
+        Assert.Null(setup.Attribute("scale"));
+    }
+
+    private static (string? Format, string? Alignment) CellFormat(XDocument sheet, XDocument styles, string address)
+    {
+        var index = (int?)Cell(sheet, address).Attribute("s") ?? 0;
+        var xf = styles.Root!.Element(Ns + "cellXfs")!.Elements().ElementAt(index);
+        return (Attr(xf, "numFmtId"), (string?)xf.Element(Ns + "alignment")?.Attribute("horizontal"));
+    }
+
+    private static XElement FindName(IEnumerable<XElement> names, string sheet, string name) =>
+        Assert.Single(names, node => Attr(node, "localSheetId") == sheet && Attr(node, "name") == name);
+
+    private static XElement Cell(XDocument sheet, string address) =>
+        sheet.Descendants(Ns + "c").Single(cell => Attr(cell, "r") == address);
+
+    private static string? Attr(XElement element, string name) => (string?)element.Attribute(name);
+    private static XDocument Read(ZipArchive zip, string path) => OpenXmlPackageHelper.LoadXmlEntry(zip, path);
+    private static void Write(ZipArchive zip, string path, XDocument doc) => OpenXmlPackageHelper.SaveXmlEntry(zip, path, doc);
+
+    private static XDocument Document(string root, string content) =>
+        XDocument.Parse($"<{root} xmlns=\"{Ns}\">{content}</{root}>");
+
+    private static XDocument Relationships(params (string Id, string Type, string Target)[] items) =>
+        new(new XElement(PackageRel + "Relationships", items.Select(item => new XElement(PackageRel + "Relationship",
+            new XAttribute("Id", item.Id), new XAttribute("Type", $"{Rel}/{item.Type}"), new XAttribute("Target", item.Target)))));
+
+    private string[] TemporaryFiles() => Directory.GetFiles(directory, "*.tmp.xlsx", SearchOption.AllDirectories);
+
+    public void Dispose() => Directory.Delete(directory, recursive: true);
+
+    private sealed class ProgressLog : IProgress<BatchRunProgress>
+    {
+        public List<BatchRunProgress> Events { get; } = [];
+        public void Report(BatchRunProgress value) => Events.Add(value);
+    }
+}

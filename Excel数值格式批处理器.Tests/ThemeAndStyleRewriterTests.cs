@@ -1,0 +1,242 @@
+using System.IO.Compression;
+using System.Xml.Linq;
+using Excel数值格式批处理器.Core;
+using Excel数值格式批处理器.Core.OpenXml;
+
+namespace Excel数值格式批处理器.Tests;
+
+public sealed class ThemeAndStyleRewriterTests
+{
+    private static readonly XNamespace Ns = OpenXmlPackageHelper.SpreadsheetNs;
+    private static readonly XNamespace Drawing = OpenXmlPackageHelper.DrawingNs;
+
+    [Fact]
+    public void 主题保留其他语种并按次序补齐中西文字体()
+    {
+        const string path = "xl/theme/theme1.xml";
+        using var stream = new MemoryStream();
+        using (var zip = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            OpenXmlPackageHelper.SaveXmlEntry(zip, path, XDocument.Parse($"""
+                <a:theme xmlns:a="{Drawing}"><a:themeElements><a:fontScheme name="原主题">
+                  <a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="微软雅黑"/><a:cs typeface="Arial"/>
+                    <a:font script="Hans" typeface="黑体"/><a:font script="Jpan" typeface="MS Gothic"/><a:extLst/></a:majorFont>
+                  <a:minorFont><a:cs typeface="Arial"/><a:font script="Hant" typeface="細明體"/></a:minorFont>
+                </a:fontScheme></a:themeElements></a:theme>
+                """));
+        }
+
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Update);
+        Assert.True(new ThemeFontRewriter().Rewrite(archive));
+        var fonts = OpenXmlPackageHelper.LoadXmlEntry(archive, path).Descendants(Drawing + "fontScheme").Single().Elements().ToArray();
+        foreach (var font in fonts)
+        {
+            Assert.Equal(["latin", "ea", "cs"], font.Elements().Take(3).Select(node => node.Name.LocalName));
+            Assert.Equal("Times New Roman", (string?)font.Element(Drawing + "latin")?.Attribute("typeface"));
+            Assert.Equal("宋体", (string?)font.Element(Drawing + "ea")?.Attribute("typeface"));
+            foreach (var script in new[] { "Hans", "Hant" })
+            {
+                var item = Assert.Single(font.Elements(Drawing + "font"), node => (string?)node.Attribute("script") == script);
+                Assert.Equal("宋体", (string?)item.Attribute("typeface"));
+            }
+        }
+
+        Assert.Equal("MS Gothic", (string?)fonts[0].Elements(Drawing + "font")
+            .Single(node => (string?)node.Attribute("script") == "Jpan").Attribute("typeface"));
+        Assert.Equal(Drawing + "extLst", fonts[0].Elements().Last().Name);
+    }
+
+    [Fact]
+    public void 没有主题时安全跳过()
+    {
+        using var stream = new MemoryStream();
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Update);
+
+        Assert.False(new ThemeFontRewriter().Rewrite(archive));
+        Assert.Empty(archive.Entries);
+    }
+
+    [Fact]
+    public void 统一全局和条件样式并保留字重字号及原有边框范围()
+    {
+        var styles = Document("styleSheet", """
+            <fonts count="9"><font><b/><i/><strike/><u/><vertAlign val="superscript"/><sz val="13"/>
+              <color theme="1" tint=".5" indexed="3" auto="1"/><name val="微软雅黑"/><scheme val="minor"/></font></fonts>
+            <fills count="5"><fill><patternFill patternType="solid"><fgColor rgb="FF0000FF"/></patternFill></fill>
+              <fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="darkHorizontal"/></fill></fills>
+            <borders count="8"><border diagonalUp="1"><left style="dashed"><color indexed="1"/></left>
+              <right style="none"/><top/><diagonal style="double"><color theme="3"/></diagonal></border></borders>
+            <cellStyleXfs><xf fillId="2"/></cellStyleXfs><cellXfs><xf fillId="1"/></cellXfs>
+            <dxfs><dxf><font><b/><color rgb="FFFF0000"/></font><fill><patternFill patternType="solid"/></fill>
+              <border><bottom style="thick"/></border></dxf></dxfs>
+            """);
+        var strings = Document("sst", """
+            <si><r><rPr><rFont val="微软雅黑"/><charset val="134"/><b/><i/><color theme="2"/><sz val="14"/><u/><scheme val="major"/></rPr><t>报告文本</t></r></si>
+            """);
+
+        var stats = new StylesheetRewriter().RewriteGlobalStyle(styles, strings, BorderUniformMode.ExistingBordersOnly);
+
+        Assert.Equal(new StylesheetRewriteStats(1, 1, 1, 1), stats);
+        var font = styles.Root!.Element(Ns + "fonts")!.Element(Ns + "font")!;
+        AssertFont(font, "name");
+        Assert.Equal(["b", "i", "strike", "u", "vertAlign", "sz", "color", "name"], font.Elements().Select(node => node.Name.LocalName));
+        Assert.Equal("13", (string?)font.Element(Ns + "sz")?.Attribute("val"));
+        var fills = styles.Root.Element(Ns + "fills")!;
+        Assert.Equal(["none", "gray125"], fills.Elements(Ns + "fill")
+            .Select(fill => (string?)fill.Element(Ns + "patternFill")?.Attribute("patternType")));
+        Assert.Empty(fills.Descendants(Ns + "fgColor"));
+        var border = styles.Root.Element(Ns + "borders")!.Element(Ns + "border")!;
+        AssertThinBlack(border.Element(Ns + "left")!);
+        AssertThinBlack(border.Element(Ns + "diagonal")!);
+        Assert.Equal("1", (string?)border.Attribute("diagonalUp"));
+        Assert.Equal("none", (string?)border.Element(Ns + "right")?.Attribute("style"));
+        Assert.True(border.Element(Ns + "top")!.IsEmpty);
+        Assert.Null(border.Element(Ns + "bottom"));
+        Assert.All(styles.Descendants(Ns + "xf"), xf => Assert.Equal("0", (string?)xf.Attribute("fillId")));
+        Assert.Equal("1", (string?)styles.Root.Element(Ns + "fonts")?.Attribute("count"));
+        Assert.Equal("2", (string?)fills.Attribute("count"));
+        Assert.Equal("1", (string?)styles.Root.Element(Ns + "borders")?.Attribute("count"));
+        var differential = Assert.Single(styles.Descendants(Ns + "dxf"));
+        Assert.Null(differential.Element(Ns + "fill"));
+        AssertFont(differential.Element(Ns + "font")!, "name");
+        AssertThinBlack(differential.Element(Ns + "border")!.Element(Ns + "bottom")!);
+        var run = Assert.Single(strings.Descendants(Ns + "rPr"));
+        AssertFont(run, "rFont");
+        Assert.Equal(["rFont", "charset", "b", "i", "color", "sz", "u"], run.Elements().Select(node => node.Name.LocalName));
+        Assert.Equal("报告文本", Assert.Single(strings.Descendants(Ns + "t")).Value);
+    }
+
+    [Fact]
+    public void 富文本的未知扩展节点保留在标准属性之后()
+    {
+        XNamespace extension = "urn:test:rich-text";
+        var styles = Document("styleSheet", "");
+        var strings = Document("sst", $"""
+            <si><r><rPr xmlns:ext="{extension}"><ext:first val="保留"/><b/><ext:second/><sz val="12"/></rPr><t>附表</t></r></si>
+            """);
+
+        new StylesheetRewriter().RewriteGlobalStyle(styles, strings, BorderUniformMode.ExistingBordersOnly);
+
+        var properties = Assert.Single(strings.Descendants(Ns + "rPr"));
+        Assert.Equal([Ns + "rFont", Ns + "b", Ns + "color", Ns + "sz", extension + "first", extension + "second"],
+            properties.Elements().Select(node => node.Name));
+        Assert.Equal("保留", (string?)properties.Element(extension + "first")?.Attribute("val"));
+    }
+
+    [Fact]
+    public void 仅金额和百分比数值或公式换格式_跨表和重复运行均复用样式()
+    {
+        var styles = Document("styleSheet", """
+            <numFmts count="99"><numFmt numFmtId="170" formatCode="yyyy-mm-dd"/><numFmt numFmtId="174" formatCode="0.0%"/></numFmts>
+            <fonts/><cellStyleXfs><xf numFmtId="14"/></cellStyleXfs>
+            <cellXfs count="99">
+              <xf numFmtId="0" fontId="1" borderId="2"><alignment horizontal="left" vertical="center" wrapText="1" indent="2" shrinkToFit="0"/><protection locked="0"/></xf>
+              <xf numFmtId="9"/><xf numFmtId="14"/><xf numFmtId="170"/><xf numFmtId="174"/><xf numFmtId="28"/>
+              <xf numFmtId="0" xfId="0" applyNumberFormat="0"/>
+            </cellXfs>
+            """);
+        const string rows = """
+            <sheetData>
+              <row r="1"><c r="A1"><v>2024</v></c></row>
+              <row r="2">
+                <c r="A2"><v>1500.5</v></c><c r="B2"><v>-30</v></c><c r="C2" s="1"><v>0.05</v></c>
+                <c r="D2" s="2"><v>45292</v></c><c r="E2" s="3"><f>TODAY()</f></c>
+                <c r="F2"><v>2024</v></c><c r="G2" t="inlineStr"><is><r><rPr><b/><sz val="11"/><scheme val="minor"/></rPr><t>123</t></r></is></c>
+                <c r="H2" t="e"><v>#VALUE!</v></c><c r="I2" t="b"><v>1</v></c><c r="J2" s="0"/>
+                <c r="K2" s="4"><v>0.1</v></c><c r="L2" s="5"><v>45292</v></c><c r="M2" s="6"><v>45292</v></c>
+                <c r="N2" t="d"><v>2024-01-01</v></c>
+              </row>
+              <row r="3"><c r="A3"><f>SUM(A2:B2)</f></c><c r="B3" t="str"><f>TEXT(A2,"0")</f></c>
+                <c r="C3" t="s"><v>0</v></c><c r="D3"><f>SUM(A2)</f><v>1500.5</v></c><c r="E3"><v/></c></row>
+            </sheetData>
+            """;
+        var sheet = Document("worksheet", rows);
+        var analysis = new ColumnAnalysisResult(default, 1, 1, new HashSet<int> { 6 }, new Dictionary<int, string>());
+        var rewriter = new NumberFormatRewriter();
+        var untouched = new[] { "A1", "D2", "E2", "F2", "G2", "H2", "I2", "J2", "L2", "M2", "N2", "B3", "C3", "E3" }
+            .ToDictionary(cellAddress => cellAddress, cellAddress => (string?)Cell(sheet, cellAddress).Attribute("s"));
+
+        Assert.Equal(6, rewriter.RewriteWorksheet(sheet, styles, analysis));
+        var amounts = new[] { "A2", "B2", "A3", "D3" }.Select(address => StyleIndex(sheet, address)).Distinct();
+        var amount = Assert.Single(amounts);
+        var percentage = StyleIndex(sheet, "C2");
+        Assert.Equal(percentage, StyleIndex(sheet, "K2"));
+        Assert.All(untouched, pair => Assert.Equal(pair.Value, (string?)Cell(sheet, pair.Key).Attribute("s")));
+
+        var xfs = styles.Root!.Element(Ns + "cellXfs")!;
+        var amountStyle = xfs.Elements().ElementAt(amount);
+        Assert.Equal("175", (string?)amountStyle.Attribute("numFmtId"));
+        Assert.Equal("10", (string?)xfs.Elements().ElementAt(percentage).Attribute("numFmtId"));
+        Assert.Equal("1", (string?)amountStyle.Attribute("applyNumberFormat"));
+        Assert.Equal("1", (string?)amountStyle.Attribute("applyAlignment"));
+        Assert.Equal("1", (string?)amountStyle.Attribute("fontId"));
+        Assert.Equal("2", (string?)amountStyle.Attribute("borderId"));
+        Assert.Equal(["alignment", "protection"], amountStyle.Elements().Select(node => node.Name.LocalName));
+        var alignment = amountStyle.Element(Ns + "alignment")!;
+        Assert.Equal(
+            new Dictionary<string, string> { ["horizontal"] = "right", ["vertical"] = "center", ["wrapText"] = "1", ["indent"] = "2", ["shrinkToFit"] = "0" },
+            alignment.Attributes().ToDictionary(attribute => attribute.Name.LocalName, attribute => attribute.Value));
+        var numFmts = Assert.Single(styles.Root.Elements(Ns + "numFmts"));
+        Assert.Equal("3", (string?)numFmts.Attribute("count"));
+        Assert.Equal("#,##0.00;-#,##0.00", (string?)numFmts.Elements().Last().Attribute("formatCode"));
+        Assert.Equal("9", (string?)xfs.Attribute("count"));
+        AssertFont(Assert.Single(sheet.Descendants(Ns + "rPr")), "rFont");
+
+        Assert.Equal(6, rewriter.RewriteWorksheet(Document("worksheet", rows), styles, analysis));
+        rewriter.RewriteWorksheet(sheet, styles, analysis);
+        Assert.Equal(9, xfs.Elements().Count());
+        Assert.Equal(3, numFmts.Elements().Count());
+    }
+
+    [Fact]
+    public void 重复数字格式编号读取最后一条定义并继续排版()
+    {
+        var styles = Document("styleSheet", """
+            <numFmts count="2"><numFmt numFmtId="170" formatCode="0.0%"/><numFmt numFmtId="170" formatCode="yyyy-mm-dd"/></numFmts>
+            <cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="170"/></cellXfs>
+            """);
+        var sheet = Document("worksheet", """
+            <sheetData><row r="1"><c r="A1" s="1"><v>45292</v></c><c r="B1"><v>3500.5</v></c></row></sheetData>
+            """);
+
+        Assert.Equal(1, new NumberFormatRewriter().RewriteWorksheet(sheet, styles,
+            new ColumnAnalysisResult(default, 0, 0, new HashSet<int>(), new Dictionary<int, string>())));
+        Assert.Equal(1, StyleIndex(sheet, "A1"));
+        Assert.Equal(171, (int?)styles.Descendants(Ns + "xf").ElementAt(StyleIndex(sheet, "B1")).Attribute("numFmtId"));
+    }
+
+    [Fact]
+    public void 缺少数字格式表时应在字体表之前创建()
+    {
+        var styles = Document("styleSheet", """<fonts/><cellXfs><xf><protection locked="1"/></xf></cellXfs>""");
+        var sheet = Document("worksheet", """<sheetData><row><c><v>3.5</v></c></row></sheetData>""");
+
+        Assert.Equal(1, new NumberFormatRewriter().RewriteWorksheet(sheet, styles,
+            new ColumnAnalysisResult(default, 0, 0, new HashSet<int>(), new Dictionary<int, string>())));
+
+        Assert.Equal(Ns + "numFmts", styles.Root!.Elements().First().Name);
+        Assert.Equal(164, (int?)styles.Root.Element(Ns + "numFmts")?.Element(Ns + "numFmt")?.Attribute("numFmtId"));
+        Assert.Equal(["alignment", "protection"], styles.Descendants(Ns + "xf").Last().Elements().Select(node => node.Name.LocalName));
+    }
+
+    private static void AssertFont(XElement font, string name)
+    {
+        Assert.Equal("Times New Roman", (string?)font.Element(Ns + name)?.Attribute("val"));
+        Assert.Equal(new XAttribute("rgb", "FF000000").ToString(), Assert.Single(font.Element(Ns + "color")!.Attributes()).ToString());
+        Assert.Null(font.Element(Ns + "scheme"));
+    }
+
+    private static void AssertThinBlack(XElement edge)
+    {
+        Assert.Equal("thin", (string?)edge.Attribute("style"));
+        Assert.Equal("FF000000", (string?)edge.Element(Ns + "color")?.Attribute("rgb"));
+    }
+
+    private static XDocument Document(string root, string content) =>
+        XDocument.Parse($"<{root} xmlns=\"{Ns}\">{content}</{root}>", LoadOptions.PreserveWhitespace);
+
+    private static XElement Cell(XDocument sheet, string address) =>
+        sheet.Descendants(Ns + "c").Single(cell => (string?)cell.Attribute("r") == address);
+
+    private static int StyleIndex(XDocument sheet, string address) => (int)Cell(sheet, address).Attribute("s")!;
+}

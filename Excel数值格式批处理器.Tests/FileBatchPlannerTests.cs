@@ -1,0 +1,263 @@
+using Excel数值格式批处理器.Core;
+
+namespace Excel数值格式批处理器.Tests;
+
+public sealed class FileBatchPlannerTests : IDisposable
+{
+    private readonly string _tempRoot;
+
+    public FileBatchPlannerTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), "Excel数值格式批处理器测试", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    private static BatchRequest CreateRequest(
+        InputMode mode,
+        IReadOnlyCollection<string> selectedFiles,
+        string? selectedFolder,
+        bool includeSubfolders,
+        string? outputRoot)
+    {
+        return new BatchRequest(
+            mode,
+            selectedFiles,
+            selectedFolder,
+            includeSubfolders,
+            outputRoot,
+            ProcessingMode.NumberFormat | ProcessingMode.BorderUniform,
+            BorderUniformMode.AllUsedRangeBorders);
+    }
+
+    [Fact]
+    public void 文件夹递归模式_应该保留原层级()
+    {
+        var sourceRoot = Path.Combine(_tempRoot, "源目录");
+        var nestedFolder = Path.Combine(sourceRoot, "一层", "二层");
+        var outputRoot = Path.Combine(_tempRoot, "输出目录");
+        Directory.CreateDirectory(nestedFolder);
+        File.WriteAllText(Path.Combine(sourceRoot, "顶层.xlsx"), "a");
+        File.WriteAllText(Path.Combine(nestedFolder, "深层.xlsx"), "b");
+
+        var planner = new FileBatchPlanner();
+        var request = CreateRequest(
+            InputMode.Folder,
+            Array.Empty<string>(),
+            sourceRoot,
+            true,
+            outputRoot);
+
+        var plan = planner.Plan(request).OrderBy(item => item.SourcePath).ToList();
+
+        Assert.Collection(
+            plan,
+            first =>
+            {
+                Assert.Equal(Path.Combine(sourceRoot, "顶层.xlsx"), first.SourcePath);
+                Assert.Equal(Path.Combine(outputRoot, "顶层.xlsx"), first.OutputPath);
+            },
+            second =>
+            {
+                Assert.Equal(Path.Combine(nestedFolder, "深层.xlsx"), second.SourcePath);
+                Assert.Equal(Path.Combine(outputRoot, "一层", "二层", "深层.xlsx"), second.OutputPath);
+            });
+    }
+
+    [Fact]
+    public void 文件夹非递归模式_不应该包含子文件夹文件()
+    {
+        var sourceRoot = Path.Combine(_tempRoot, "源目录");
+        var nestedFolder = Path.Combine(sourceRoot, "子目录");
+        var outputRoot = Path.Combine(_tempRoot, "输出目录");
+        Directory.CreateDirectory(nestedFolder);
+        File.WriteAllText(Path.Combine(sourceRoot, "顶层.xlsx"), "a");
+        File.WriteAllText(Path.Combine(nestedFolder, "深层.xlsx"), "b");
+
+        var planner = new FileBatchPlanner();
+        var request = CreateRequest(
+            InputMode.Folder,
+            Array.Empty<string>(),
+            sourceRoot,
+            false,
+            outputRoot);
+
+        var plan = planner.Plan(request).ToList();
+
+        var single = Assert.Single(plan);
+        Assert.Equal(Path.Combine(sourceRoot, "顶层.xlsx"), single.SourcePath);
+        Assert.Equal(Path.Combine(outputRoot, "顶层.xlsx"), single.OutputPath);
+    }
+
+    [Fact]
+    public void 手动多选文件模式_重名文件应该自动避让()
+    {
+        var folderA = Path.Combine(_tempRoot, "A");
+        var folderB = Path.Combine(_tempRoot, "B");
+        var outputRoot = Path.Combine(_tempRoot, "输出目录");
+        Directory.CreateDirectory(folderA);
+        Directory.CreateDirectory(folderB);
+        var fileA = Path.Combine(folderA, "报表.xlsx");
+        var fileB = Path.Combine(folderB, "报表.xlsx");
+        File.WriteAllText(fileA, "a");
+        File.WriteAllText(fileB, "b");
+
+        var planner = new FileBatchPlanner();
+        var request = CreateRequest(
+            InputMode.Files,
+            new[] { fileA, fileB },
+            null,
+            false,
+            outputRoot);
+
+        var plan = planner.Plan(request).ToList();
+        var outputPaths = plan.Select(item => item.OutputPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        Assert.Equal(2, plan.Count);
+        Assert.Contains(Path.Combine(outputRoot, "报表.xlsx"), outputPaths);
+        Assert.Contains(Path.Combine(outputRoot, "报表 (2).xlsx"), outputPaths);
+    }
+
+    [Fact]
+    public void 应该只包含Xlsx文件()
+    {
+        var sourceRoot = Path.Combine(_tempRoot, "源目录");
+        var outputRoot = Path.Combine(_tempRoot, "输出目录");
+        Directory.CreateDirectory(sourceRoot);
+        File.WriteAllText(Path.Combine(sourceRoot, "保留.xlsx"), "a");
+        File.WriteAllText(Path.Combine(sourceRoot, "跳过.xlsm"), "b");
+        File.WriteAllText(Path.Combine(sourceRoot, "跳过.xls"), "c");
+
+        var planner = new FileBatchPlanner();
+        var request = CreateRequest(
+            InputMode.Folder,
+            Array.Empty<string>(),
+            sourceRoot,
+            false,
+            outputRoot);
+
+        var plan = planner.Plan(request).ToList();
+
+        var single = Assert.Single(plan);
+        Assert.Equal(Path.Combine(sourceRoot, "保留.xlsx"), single.SourcePath);
+    }
+
+    [Fact]
+    public void 文件夹模式_未指定输出目录_应该在原目录附加已排版后缀()
+    {
+        var sourceRoot = Path.Combine(_tempRoot, "源目录");
+        var nestedFolder = Path.Combine(sourceRoot, "子目录");
+        Directory.CreateDirectory(nestedFolder);
+        File.WriteAllText(Path.Combine(sourceRoot, "顶层.xlsx"), "a");
+        File.WriteAllText(Path.Combine(nestedFolder, "深层.xlsx"), "b");
+
+        var planner = new FileBatchPlanner();
+        var request = CreateRequest(
+            InputMode.Folder,
+            Array.Empty<string>(),
+            sourceRoot,
+            true,
+            null);
+
+        var plan = planner.Plan(request).OrderBy(item => item.SourcePath).ToList();
+
+        Assert.Collection(
+            plan,
+            first =>
+            {
+                Assert.Equal(Path.Combine(sourceRoot, "顶层.xlsx"), first.SourcePath);
+                Assert.Equal(Path.Combine(sourceRoot, "顶层_已排版.xlsx"), first.OutputPath);
+            },
+            second =>
+            {
+                Assert.Equal(Path.Combine(nestedFolder, "深层.xlsx"), second.SourcePath);
+                Assert.Equal(Path.Combine(nestedFolder, "深层_已排版.xlsx"), second.OutputPath);
+            });
+    }
+
+    [Fact]
+    public void 多选文件模式_未指定输出目录_应该在原目录附加已排版后缀()
+    {
+        var folderA = Path.Combine(_tempRoot, "A");
+        Directory.CreateDirectory(folderA);
+        var fileA = Path.Combine(folderA, "报表.xlsx");
+        File.WriteAllText(fileA, "a");
+
+        var planner = new FileBatchPlanner();
+        var request = CreateRequest(
+            InputMode.Files,
+            new[] { fileA },
+            null,
+            false,
+            null);
+
+        var plan = planner.Plan(request).ToList();
+        var single = Assert.Single(plan);
+
+        Assert.Equal(fileA, single.SourcePath);
+        Assert.Equal(Path.Combine(folderA, "报表_已排版.xlsx"), single.OutputPath);
+    }
+
+    [Fact]
+    public void 未选择任何处理类型_应该直接报错()
+    {
+        var planner = new FileBatchPlanner();
+        var request = new BatchRequest(
+            InputMode.Files,
+            new[] { Path.Combine(_tempRoot, "空白.xlsx") },
+            null,
+            false,
+            Path.Combine(_tempRoot, "输出目录"),
+            ProcessingMode.None,
+            BorderUniformMode.AllUsedRangeBorders);
+
+        var exception = Assert.Throws<ArgumentException>(() => planner.Plan(request));
+
+        Assert.Contains("至少要选择一种处理类型", exception.Message);
+    }
+
+    [Theory]
+    [InlineData(InputMode.Files)]
+    [InlineData(InputMode.Folder)]
+    public void 文件扫描_应自动跳过临时锁定文件(InputMode mode)
+    {
+        var locked = Path.Combine(_tempRoot, "~$预算表.xlsx");
+        var workbook = Path.Combine(_tempRoot, "预算表.XLSX");
+        File.WriteAllText(locked, "临时文件");
+        File.WriteAllText(workbook, "工作簿");
+        var request = CreateRequest(mode, [locked, workbook], _tempRoot, false, null);
+
+        Assert.Equal(workbook, Assert.Single(new FileBatchPlanner().Plan(request)).SourcePath);
+    }
+
+    [Theory]
+    [InlineData(InputMode.Files)]
+    [InlineData(InputMode.Folder)]
+    public void 输出目录规范化后等于源目录时_应拒绝覆盖源工作簿(InputMode mode)
+    {
+        var sourceFolder = Directory.CreateDirectory(Path.Combine(_tempRoot, "Source")).FullName;
+        var workbook = Path.Combine(sourceFolder, "预算表.xlsx");
+        File.WriteAllText(workbook, "工作簿");
+        var outputFolder = Path.Combine(_tempRoot, ".", "source");
+        var request = CreateRequest(mode, [workbook], sourceFolder, false, outputFolder);
+
+        Assert.Throws<InvalidOperationException>(() => new FileBatchPlanner().Plan(request));
+    }
+
+    [Fact]
+    public void 批次中输出路径与另一个源工作簿相同时_应拒绝覆盖源工作簿()
+    {
+        var first = Path.Combine(_tempRoot, "预算表.xlsx");
+        var second = Path.Combine(_tempRoot, "预算表_已排版.xlsx");
+        var request = CreateRequest(InputMode.Files, [first, second], null, false, null);
+
+        Assert.Throws<InvalidOperationException>(() => new FileBatchPlanner().Plan(request));
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_tempRoot))
+        {
+            Directory.Delete(_tempRoot, true);
+        }
+    }
+}

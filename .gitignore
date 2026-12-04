@@ -1,0 +1,24 @@
+# .NET build outputs
+bin/
+obj/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+TestResults/
+
+# Local IDE / publish scratch directories
+.trae/
+.idea/
+.vscode/
+tmp_repro/
+dist/
+publish/
+
+# Temporary Excel & OS files
+~$*.xlsx
+*.tmp.xlsx
+Thumbs.db
+Desktop.ini
+.DS_Store

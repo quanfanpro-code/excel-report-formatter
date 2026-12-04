@@ -1,0 +1,242 @@
+<ui:FluentWindow x:Class="Excel数值格式批处理器.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+        mc:Ignorable="d"
+        Title="Excel出报告排版器" Height="620" Width="940" MinHeight="580" MinWidth="920"
+        WindowStartupLocation="CenterScreen"
+        ExtendsContentIntoTitleBar="True"
+        WindowBackdropType="Mica"
+        WindowCornerPreference="Round"
+        FontFamily="Microsoft YaHei">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <ui:TitleBar Grid.Row="0" Title="Excel出报告排版器">
+            <ui:TitleBar.Resources>
+                <Style TargetType="ui:TitleBarButton" BasedOn="{StaticResource {x:Type ui:TitleBarButton}}">
+                    <Style.Triggers>
+                        <Trigger Property="ButtonType" Value="Minimize">
+                            <Setter Property="Background" Value="#1A73E8" />
+                            <Setter Property="ButtonsForeground" Value="White" />
+                            <Setter Property="MouseOverBackground" Value="#1557B0" />
+                            <Setter Property="MouseOverButtonsForeground" Value="White" />
+                        </Trigger>
+                        <Trigger Property="ButtonType" Value="Maximize">
+                            <Setter Property="Background" Value="#107C10" />
+                            <Setter Property="ButtonsForeground" Value="White" />
+                            <Setter Property="MouseOverBackground" Value="#0B5A0B" />
+                            <Setter Property="MouseOverButtonsForeground" Value="White" />
+                        </Trigger>
+                        <Trigger Property="ButtonType" Value="Restore">
+                            <Setter Property="Background" Value="#107C10" />
+                            <Setter Property="ButtonsForeground" Value="White" />
+                            <Setter Property="MouseOverBackground" Value="#0B5A0B" />
+                            <Setter Property="MouseOverButtonsForeground" Value="White" />
+                        </Trigger>
+                        <Trigger Property="ButtonType" Value="Close">
+                            <Setter Property="Background" Value="#E81123" />
+                            <Setter Property="ButtonsForeground" Value="White" />
+                            <Setter Property="MouseOverBackground" Value="#F1707A" />
+                            <Setter Property="MouseOverButtonsForeground" Value="White" />
+                        </Trigger>
+                    </Style.Triggers>
+                </Style>
+            </ui:TitleBar.Resources>
+        </ui:TitleBar>
+
+        <Grid Grid.Row="1" Margin="16,0,16,16">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <Border Grid.Row="0" Grid.Column="0" Background="{DynamicResource ControlFillColorDefaultBrush}"
+                    CornerRadius="8" Padding="14" Margin="0,0,8,10">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="输入" FontSize="13" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                    <TextBox x:Name="InputPathTextBox"
+                             Grid.Row="1"
+                             IsReadOnly="True"
+                             Height="30"
+                             VerticalContentAlignment="Center"
+                             Padding="8,0"
+                             Margin="0,0,0,8"/>
+                    <Grid Grid.Row="2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <ui:Button x:Name="BrowseFilesButton"
+                                   Grid.Column="0"
+                                   Content="浏览文件"
+                                   Width="96"
+                                   Height="30"
+                                   Margin="0,0,8,0"
+                                   Click="BrowseFilesButton_Click"
+                                   Appearance="Primary"/>
+                        <ui:Button x:Name="BrowseFolderButton"
+                                   Grid.Column="1"
+                                   Content="浏览文件夹"
+                                   Width="96"
+                                   Height="30"
+                                   Margin="0,0,8,0"
+                                   Click="BrowseFolderButton_Click"
+                                   Appearance="Primary"/>
+                        <CheckBox x:Name="IncludeSubfoldersCheckBox"
+                                  Grid.Column="2"
+                                  Content="包含子文件夹"
+                                  VerticalAlignment="Center"
+                                  FontSize="12"
+                                  IsEnabled="False"/>
+                    </Grid>
+                </Grid>
+            </Border>
+
+            <Border Grid.Row="0" Grid.Column="1" Background="{DynamicResource ControlFillColorDefaultBrush}"
+                    CornerRadius="8" Padding="14" Margin="8,0,0,10">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="输出" FontSize="13" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                    <Grid Grid.Row="1">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="OutputPathTextBox"
+                                 Grid.Column="0"
+                                 IsReadOnly="True"
+                                 Height="30"
+                                 VerticalContentAlignment="Center"
+                                 Padding="8,0"
+                                 Margin="0,0,8,0"/>
+                        <ui:Button x:Name="SelectOutputButton"
+                                   Grid.Column="1"
+                                   Content="选择输出目录"
+                                   Width="116"
+                                   Height="30"
+                                   Click="SelectOutputButton_Click"
+                                   Appearance="Secondary"
+                                   Margin="0,0,8,0"/>
+                        <ui:Button x:Name="ClearOutputButton"
+                                   Grid.Column="2"
+                                   Content="清空"
+                                   Width="64"
+                                   Height="30"
+                                   Click="ClearOutputButton_Click"
+                                   Appearance="Secondary"/>
+                    </Grid>
+                </Grid>
+            </Border>
+
+            <Border Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" Background="{DynamicResource ControlFillColorDefaultBrush}"
+                    CornerRadius="8" Padding="14" Margin="0,0,0,10">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="自动排版规则" FontSize="13" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                    <TextBlock Grid.Row="1"
+                               TextWrapping="Wrap"
+                               FontSize="12"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               LineHeight="20"
+                               Text="纯白底纯黑字，统一已有边框。全表数字和英文用新罗马，中文用宋体。&#x0a;金额按千分位、两位小数右对齐，自动避开序号、年份、日期等非金额列。百分比仍按百分比显示，各可见工作表全表隐藏零值。&#x0a;按内容自动选择 A4 横向或纵向，页边距上 2 cm、下 3 cm、左右各 1.5 cm。打印一页宽，识别表头并设置跨页重复。&#x0a;排版引擎零外部依赖，无需安装 Excel，直接排版副本并保留原表。"/>
+                </Grid>
+            </Border>
+
+            <Grid Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="2">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+                <Grid Grid.Row="0" Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <ui:Button x:Name="StartButton"
+                               Grid.Column="0"
+                               Width="128"
+                               Height="32"
+                               FontSize="13"
+                               FontWeight="SemiBold"
+                               Content="开始处理"
+                               Click="StartButton_Click"
+                               Appearance="Primary"/>
+
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="12,0,12,0">
+                        <Grid>
+                            <TextBlock x:Name="StatusTextBlock" Text="就绪" FontSize="12"/>
+                            <TextBlock x:Name="ProgressTextBlock" Text="" FontSize="12" HorizontalAlignment="Right"/>
+                        </Grid>
+                        <ProgressBar x:Name="ProgressBar"
+                                     Minimum="0"
+                                     Maximum="100"
+                                     Value="0"
+                                     Height="3"
+                                     Margin="0,4,0,0"/>
+                    </StackPanel>
+
+                    <ui:Button x:Name="ClearLogButton"
+                               Grid.Column="2"
+                               Width="92"
+                               Height="30"
+                               Content="清空日志"
+                               Click="ClearLogButton_Click"
+                               Appearance="Secondary"/>
+                </Grid>
+
+                <Border Grid.Row="1" Background="{DynamicResource ControlFillColorDefaultBrush}"
+                        CornerRadius="8" Padding="12">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock Grid.Row="0" Text="日志" FontSize="13" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                        <RichTextBox x:Name="LogTextBox"
+                                     Grid.Row="1"
+                                     IsReadOnly="True"
+                                     VerticalScrollBarVisibility="Auto"
+                                     FontSize="11"
+                                     BorderThickness="0"
+                                     Background="#1E1E1E"
+                                     Foreground="#CCCCCC">
+                            <RichTextBox.Resources>
+                                <Style TargetType="{x:Type Paragraph}">
+                                    <Setter Property="Margin" Value="0,0,0,2"/>
+                                    <Setter Property="LineHeight" Value="15"/>
+                                </Style>
+                            </RichTextBox.Resources>
+                            <FlowDocument PagePadding="4" FontFamily="Microsoft YaHei" FontSize="11"/>
+                        </RichTextBox>
+                    </Grid>
+                </Border>
+            </Grid>
+        </Grid>
+    </Grid>
+</ui:FluentWindow>

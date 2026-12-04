@@ -1,0 +1,100 @@
+using System.Xml.Linq;
+using Excel数值格式批处理器.Core;
+using Excel数值格式批处理器.Core.Analysis;
+
+namespace Excel数值格式批处理器.Tests;
+
+public sealed class A4PageLayoutAnalyzerTests
+{
+    [Theory]
+    [InlineData(4, 13.4, 30, PageOrientation.Portrait, 1)]
+    [InlineData(4, 13.4, 100, PageOrientation.Portrait, 0)]
+    [InlineData(1, 130.162, 20, PageOrientation.Portrait, 1)]
+    [InlineData(1, 130.164, 20, PageOrientation.Landscape, 1)]
+    [InlineData(15, 14.2857142857, 54, PageOrientation.Landscape, 1)]
+    [InlineData(15, 14.2857142857, 56, PageOrientation.Landscape, 0)]
+    public void 依据列宽和缩放后行高决定方向及页数(int columns, double width, int rows, PageOrientation orientation, int fitHeight)
+    {
+        var plan = Analyze(FormattableString.Invariant(
+            $"""<cols><col min="1" max="{columns}" width="{width}"/></cols><sheetData/>"""),
+            new SheetBounds(1, rows, 1, columns, false));
+
+        Assert.Equal(orientation, plan.Orientation);
+        Assert.Equal(fitHeight, plan.FitToHeight);
+        Assert.Equal(1, plan.FitToWidth);
+        Assert.Equal(columns * width * 5.6, plan.EstimatedContentWidthPoints, 6);
+        Assert.Equal(rows * 15, plan.EstimatedContentHeightPoints);
+        Assert.Equal(510.24 / plan.EstimatedContentWidthPoints, plan.PortraitScaleRatio, 8);
+    }
+
+    [Fact]
+    public void 宽度优先取列设置并按实际内容估算缺失列_高度计入间隔行()
+    {
+        var plan = Analyze("""
+            <sheetFormatPr defaultRowHeight="20"/>
+            <cols><col min="1" max="1" width="12"/><col min="4" max="4" hidden="true" width="100"/></cols>
+            <sheetData>
+              <row r="1" ht="30"><c r="A1" t="str"><v>显式列宽优先</v></c><c r="B1" t="s"><v>0</v></c></row>
+              <row r="2" hidden="1" ht="99"><c r="F2"><v>12</v></c></row>
+              <row r="4"><c r="C4" t="inlineStr"><is><r><t>abcdefghijklmnopqrstuvwxyz</t></r><r><t>abcdefghijklmnopqrstuvwxyz</t></r></is></c><c r="F4"><v>123</v></c></row>
+            </sheetData>
+            """, new SheetBounds(1, 4, 1, 6, false), sharedStrings: ["中文字符A"]);
+
+        Assert.Equal((12 + 11 + 50 + 0 + 9 + 9) * 5.6, plan.EstimatedContentWidthPoints, 8);
+        Assert.Equal(70d, plan.EstimatedContentHeightPoints);
+    }
+
+    [Theory]
+    [InlineData("表2-1 投资汇总表", "'表2-1 投资汇总表'")]
+    [InlineData("A'B", "'A''B'")]
+    public void 生成正确的打印区域和重复标题(string sheetName, string prefix)
+    {
+        var plan = Analyze("<sheetData/>", new SheetBounds(1, 30, 1, 6, false), sheetName, 3);
+
+        Assert.Equal($"{prefix}!$A$1:$F$30", plan.PrintAreaFormula);
+        Assert.Equal($"{prefix}!$1:$3", plan.PrintTitlesFormula);
+    }
+
+    [Fact]
+    public void 默认隐藏的间隔行不应把短表推到多页()
+    {
+        var plan = Analyze("""
+            <sheetFormatPr defaultRowHeight="20" zeroHeight="1"/>
+            <sheetData>
+              <row r="1" hidden="0" ht="30"><c r="A1"><v>1</v></c></row>
+              <row r="100" hidden="0" ht="20"><c r="A100"><v>2</v></c></row>
+            </sheetData>
+            """, new SheetBounds(1, 100, 1, 1, false));
+
+        Assert.Equal(50d, plan.EstimatedContentHeightPoints);
+        Assert.Equal(1, plan.FitToHeight);
+    }
+
+    [Fact]
+    public void 空表不生成打印名称并使用默认布局()
+    {
+        var plan = Analyze("<sheetData/>", new SheetBounds(0, 0, 0, 0, true));
+
+        Assert.Null(plan.PrintAreaFormula);
+        Assert.Null(plan.PrintTitlesFormula);
+        Assert.Equal(PageOrientation.Portrait, plan.Orientation);
+        Assert.Equal(1, plan.FitToWidth);
+        Assert.Equal(0, plan.FitToHeight);
+    }
+
+    [Fact]
+    public void 已取消时停止分析()
+    {
+        Assert.Throws<OperationCanceledException>(() => new A4PageLayoutAnalyzer().Analyze(
+            "明细", Worksheet("<sheetData/>"), [], new ColumnAnalysisResult(default, 0, 0, new HashSet<int>(), new Dictionary<int, string>()),
+            new CancellationToken(canceled: true)));
+    }
+
+    private static A4PagePlan Analyze(string content, SheetBounds bounds, string sheetName = "明细", int headerEnd = 0,
+        IReadOnlyList<string>? sharedStrings = null) =>
+        new A4PageLayoutAnalyzer().Analyze(sheetName, Worksheet(content), sharedStrings ?? [],
+            new ColumnAnalysisResult(bounds, headerEnd == 0 ? 0 : 1, headerEnd, new HashSet<int>(), new Dictionary<int, string>()));
+
+    private static XDocument Worksheet(string content) =>
+        XDocument.Parse($"""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{content}</worksheet>""");
+}
