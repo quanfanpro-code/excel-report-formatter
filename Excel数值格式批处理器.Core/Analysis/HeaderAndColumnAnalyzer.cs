@@ -40,6 +40,13 @@ public sealed class HeaderAndColumnAnalyzer
     private static readonly string[] PreHeaderBusinessKeywords =
         ["金额", "余额", "单价", "收入", "成本", "费用", "借方", "贷方"];
 
+    // 金额/非金额列名的其余明确表头词由 ExcelFormattingRules 现有规则覆盖，这里只补它未覆盖的业务列名。
+    private static readonly string[] ExplicitDataHeaderKeywords =
+    [
+        "名称", "项目", "摘要", "科目", "客户", "供应商", "发生额", "借方", "贷方",
+        "完成值", "小计", "比例", "占比", "比率"
+    ];
+
     // 表前“标签｜具体值”中的具体值只认日期、币种单位和公司名，避免把“日期｜财务资料”这类真实列名当成说明行。
     private static readonly Regex PreHeaderDateValue = new(
         @"\A\d{4}\s*[-/.年]\s*\d{1,2}(?:\s*[-/.月]\s*\d{1,2}\s*日?)?\z", RegexOptions.CultureInvariant);
@@ -366,7 +373,10 @@ public sealed class HeaderAndColumnAnalyzer
                 continue;
             }
 
-            if (PreHeaderBusinessKeywords.Any(word => text.Contains(word, StringComparison.Ordinal)))
+            // 行内出现明确业务数据列名（如“客户代码”“完成值”）时整行不是表前说明行，
+            // 否则“编制人｜客户代码｜完成值”会被当成“编制人＋人名”吞掉首段真实表头。
+            if (IsExplicitDataHeaderName(text)
+                || PreHeaderBusinessKeywords.Any(word => text.Contains(word, StringComparison.Ordinal)))
             {
                 return false;
             }
@@ -435,7 +445,8 @@ public sealed class HeaderAndColumnAnalyzer
         return text.Length > 0
             && text.IndexOfAny(['：', ':']) < 0
             && !PreHeaderInfoLabels.Contains(text, StringComparer.Ordinal)
-            && !StrongHeaderLabels.Contains(text);
+            && !StrongHeaderLabels.Contains(text)
+            && !IsExplicitDataHeaderName(text);
     }
 
     private static bool IsConcretePreHeaderValue(SheetCell cell)
@@ -456,10 +467,17 @@ public sealed class HeaderAndColumnAnalyzer
             && text.IndexOfAny(['：', ':']) < 0
             && !PreHeaderInfoLabels.Contains(text, StringComparer.Ordinal)
             && !StrongHeaderLabels.Contains(text)
+            && !IsExplicitDataHeaderName(text)
             && (PreHeaderCurrencyValues.Contains(text, StringComparer.Ordinal)
                 || PreHeaderDateValue.IsMatch(text)
                 || PreHeaderOrganizationSuffixes.Any(suffix => text.EndsWith(suffix, StringComparison.Ordinal)));
     }
+
+    // 复用 ExcelFormattingRules 的金额/非金额列名规则，判断文字是否本身就是明确的业务数据列名。
+    private static bool IsExplicitDataHeaderName(string text) =>
+        ExcelFormattingRules.IsNonMonetaryHeaderText(text)
+        || ExcelFormattingRules.IsExplicitMonetaryHeaderText(text)
+        || ExplicitDataHeaderKeywords.Any(word => text.Contains(word, StringComparison.Ordinal));
 
     private static bool HasLaterStrongHeaderRow(SortedDictionary<int, List<SheetCell>> rows, int startRow, int endRow,
         CancellationToken cancellationToken)

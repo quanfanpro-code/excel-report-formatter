@@ -1767,6 +1767,40 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
     }
 
     [Fact]
+    public void 首段编制人与客户代码同列名表头下方客户代码保持整数()
+    {
+        var source = MakeWorkbook(fileName: "compiler_code_header.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            Write(archive, NarrowSheet, Document("worksheet", """
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>编制人</v></c><c r="B1" t="str"><v>客户代码</v></c>
+                    <c r="C1" t="str"><v>完成值</v></c></row>
+                  <row r="2"><c r="A2" t="str"><v>张三</v></c><c r="B2"><v>1001</v></c><c r="C2"><v>1000</v></c></row>
+                  <row r="3"><c r="A3" t="str"><v>李四</v></c><c r="B3"><v>1002</v></c><c r="C3"><v>2000</v></c></row>
+                  <row r="5"><c r="A5" t="str"><v>项目</v></c><c r="B5" t="str"><v>金额</v></c></row>
+                  <row r="6"><c r="A6" t="str"><v>材料</v></c><c r="B6"><v>500</v></c></row>
+                </sheetData>
+                """));
+        }
+
+        var output = Path.Combine(directory, "compiler_code_header_out.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
+
+        using var zip = ZipFile.OpenRead(output);
+        var sheet = Read(zip, NarrowSheet);
+        var stylesOut = Read(zip, Styles);
+        var amountId = Attr(Assert.Single(stylesOut.Descendants(Ns + "numFmt"),
+            node => Attr(node, "formatCode") == "#,##0.00;-#,##0.00"), "numFmtId");
+        Assert.Equal("0", CellFormat(sheet, stylesOut, "B2").Format);
+        Assert.Equal("0", CellFormat(sheet, stylesOut, "B3").Format);
+        Assert.Equal((amountId, "right"), CellFormat(sheet, stylesOut, "C2"));
+        Assert.Equal((amountId, "right"), CellFormat(sheet, stylesOut, "C3"));
+        Assert.Equal((amountId, "right"), CellFormat(sheet, stylesOut, "B6"));
+        new WorkbookIntegrityValidator().Validate(source, output);
+    }
+
+    [Fact]
     public void 两段表首段独立字段列名表头下方金额正常排版()
     {
         var source = MakeWorkbook(fileName: "two_segment_header.xlsx");

@@ -825,6 +825,26 @@ public sealed class HeaderAndColumnAnalyzerTests
     }
 
     [Fact]
+    public void 首段编制人与客户代码同列名行应识别为真实表头()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>编制人</v></c><c r="B1" t="str"><v>客户代码</v></c>
+              <c r="C1" t="str"><v>完成值</v></c></row>
+            <row r="2"><c r="A2" t="str"><v>张三</v></c><c r="B2"><v>1001</v></c><c r="C2"><v>1000</v></c></row>
+            <row r="3"><c r="A3" t="str"><v>李四</v></c><c r="B3"><v>1002</v></c><c r="C3"><v>2000</v></c></row>
+            <row r="5"><c r="A5" t="str"><v>项目</v></c><c r="B5" t="str"><v>金额</v></c></row>
+            <row r="6"><c r="A6" t="str"><v>材料</v></c><c r="B6"><v>500</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 1), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Contains(2, analysis.ExcludedColumns);
+        Assert.DoesNotContain(3, analysis.ExcludedColumns);
+        Assert.Contains(analysis.HeaderBlocks, block => block.StartRow == 5);
+    }
+
+    [Fact]
     public void 两段表首段独立字段列名行应识别为真实表头()
     {
         var worksheet = Worksheet("""
