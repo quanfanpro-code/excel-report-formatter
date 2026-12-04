@@ -652,6 +652,105 @@ public sealed class HeaderAndColumnAnalyzerTests
             .Single(cell => (string?)cell.Attribute("r") == "C2").Attribute("s"));
     }
 
+    [Fact]
+    public void 金额单位元信息行不得压过下方业务表头()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>金额单位：元</v></c><c r="B1" t="str"><v>币种：人民币</v></c></row>
+            <row r="2"><c r="A2" t="str"><v>科目编码</v></c><c r="B2" t="str"><v>期初余额</v></c></row>
+            <row r="3"><c r="A3"><v>1001</v></c><c r="B3"><v>1000</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((2, 2), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+    }
+
+    [Fact]
+    public void 首段本币金额表头不得被当作表前说明行()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>本币金额：人民币</v></c><c r="B1" t="str"><v>备注</v></c></row>
+            <row r="2"><c r="A2"><v>12345</v></c><c r="B2" t="str"><v>甲</v></c></row>
+            <row r="5"><c r="A5" t="str"><v>科目编码</v></c><c r="B5" t="str"><v>科目名称</v></c>
+              <c r="C5" t="str"><v>期初余额</v></c></row>
+            <row r="6"><c r="A6"><v>1001</v></c><c r="B6" t="str"><v>库存现金</v></c><c r="C6"><v>100</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 1), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Equal("本币金额：人民币", analysis.ColumnHeaders[1]);
+        Assert.DoesNotContain(1, analysis.ExcludedColumns);
+    }
+
+    [Fact]
+    public void 表前只有日期和单位时仍应让下方业务表头胜出()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>日期</v></c><c r="B1" t="str"><v>2025-12-31</v></c>
+              <c r="C1" t="str"><v>单位</v></c><c r="D1" t="str"><v>元</v></c></row>
+            <row r="2"><c r="A2" t="str"><v>科目编码</v></c><c r="B2" t="str"><v>科目名称</v></c>
+              <c r="C2" t="str"><v>期初余额</v></c><c r="D2" t="str"><v>分摊系数</v></c>
+              <c r="E2" t="str"><v>分摊金额</v></c></row>
+            <row r="3"><c r="A3"><v>1001</v></c><c r="B3" t="str"><v>库存现金</v></c>
+              <c r="C3"><v>1000</v></c><c r="D3"><v>0.0049</v></c><c r="E3"><v>490000</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((2, 2), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Contains(1, analysis.ExcludedColumns);
+        Assert.Contains(4, analysis.ExcludedColumns);
+        Assert.DoesNotContain(3, analysis.ExcludedColumns);
+        Assert.DoesNotContain(5, analysis.ExcludedColumns);
+    }
+
+    [Fact]
+    public void 明确金额列使用补零格式时仍应按金额列排版()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>收入金额</v></c></row>
+            <row r="2"><c r="A2" t="str"><v>甲</v></c><c r="B2" s="1"><v>100234</v></c></row>
+            """);
+        var styles = XDocument.Parse($"""
+            <styleSheet xmlns="{OpenXmlPackageHelper.SpreadsheetNs}">
+              <numFmts count="1"><numFmt numFmtId="167" formatCode="000000"/></numFmts>
+              <cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="167"/></cellXfs>
+            </styleSheet>
+            """);
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        new NumberFormatRewriter().RewriteWorksheet(worksheet, styles, analysis, new Dictionary<int, double>());
+
+        var styleIndex = (int)worksheet.Descendants(OpenXmlPackageHelper.SpreadsheetNs + "c")
+            .Single(cell => (string?)cell.Attribute("r") == "B2").Attribute("s")!;
+        var formatId = (string)styles.Root!.Element(OpenXmlPackageHelper.SpreadsheetNs + "cellXfs")!
+            .Elements(OpenXmlPackageHelper.SpreadsheetNs + "xf").ElementAt(styleIndex)
+            .Attribute("numFmtId")!;
+        var formatCode = styles.Root.Element(OpenXmlPackageHelper.SpreadsheetNs + "numFmts")!
+            .Elements(OpenXmlPackageHelper.SpreadsheetNs + "numFmt")
+            .Single(node => (string?)node.Attribute("numFmtId") == formatId)
+            .Attribute("formatCode")!.Value;
+        Assert.Equal("#,##0.00;-#,##0.00", formatCode);
+    }
+
+    [Fact]
+    public void 首列直接以具体年度开头时不得因数据为一二三而当作序号排除()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>2025年度</v></c><c r="B1" t="str"><v>2024年度</v></c></row>
+            <row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>100</v></c></row>
+            <row r="3"><c r="A3"><v>2</v></c><c r="B3"><v>200</v></c></row>
+            <row r="4"><c r="A4"><v>3</v></c><c r="B4"><v>300</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 1), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Empty(analysis.ExcludedColumns);
+    }
+
     private static XDocument Worksheet(string rows, params string[] mergeReferences)
     {
         var worksheet = XDocument.Parse($"""

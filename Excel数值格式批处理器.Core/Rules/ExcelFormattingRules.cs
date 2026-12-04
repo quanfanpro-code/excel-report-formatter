@@ -35,6 +35,12 @@ public static class ExcelFormattingRules
         @"(?:19|20)[0-9]{2}\s*年", RegexOptions.CultureInvariant);
     private static readonly Regex FormatDecorationToken = new(
         """\\.|"[^"]*"|\[[^\]]*\]""", RegexOptions.CultureInvariant);
+    // 列名明确以这些非金额性质词结尾时，前缀里的“成本/费用/收入/资产”等词不得把整列误判为金额。
+    private static readonly string[] NonMonetarySuffixes =
+    [
+        "分摊系数", "比例系数", "系数", "权重", "年限", "编码", "代码", "字号", "账号",
+        "证件号", "税号", "期间", "年月"
+    ];
     private static readonly string[] MonetaryUnitLabels = ["（元）", "（万元）", "(元)", "(万元)"];
     private static readonly string[] MonetaryKeywords =
     [
@@ -270,6 +276,10 @@ public static class ExcelFormattingRules
             && !sections.Any(ContainsDigitPlaceholder);
     }
 
+    /// <summary>列名含具体四位年份（如 2025年度）时表示横向年度对比金额列。</summary>
+    public static bool ContainsSpecificYearLabel(string? headerText) =>
+        !string.IsNullOrWhiteSpace(headerText) && SpecificYearLabel.IsMatch(headerText);
+
     /// <summary>列头明确表达金额含义时返回 true，用于压过“最左列递增整数=序号”的启发式。</summary>
     public static bool IsExplicitMonetaryHeaderText(string? headerText)
     {
@@ -292,6 +302,12 @@ public static class ExcelFormattingRules
             || MonetaryUnitLabels.Any(unit => text.EndsWith(unit, StringComparison.Ordinal)))
         {
             return false;
+        }
+
+        // “成本分摊系数”“费用分摊系数”“收入确认年限”“资产编号”等后缀已明确业务性质，优先于前缀金额词。
+        if (NonMonetarySuffixes.Any(suffix => text.EndsWith(suffix, StringComparison.Ordinal)))
+        {
+            return true;
         }
 
         if (IdentifierKeywords.Any(word => text.Contains(word, StringComparison.Ordinal)))
@@ -341,7 +357,7 @@ public static class ExcelFormattingRules
 
     internal static bool IsMonetaryUnitLabel(string? text) => Array.IndexOf(MonetaryUnitLabels, text) >= 0;
 
-    private static IEnumerable<string> SplitFormatSections(string formatCode)
+    internal static IEnumerable<string> SplitFormatSections(string formatCode)
     {
         var start = 0;
         var inQuote = false;

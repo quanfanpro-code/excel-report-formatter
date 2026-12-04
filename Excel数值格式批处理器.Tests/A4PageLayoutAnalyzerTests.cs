@@ -203,6 +203,22 @@ public sealed class A4PageLayoutAnalyzerTests
         Assert.Null(plan.PrintAreaFormula);
         Assert.Equal("'明细'!$1:$1", plan.PrintTitlesFormula);
         Assert.Equal(PageOrientation.Portrait, plan.Orientation);
+        // 带绘图时绝不能按数据区把整张表压成一页高，否则下方图表会把文字压到几磅。
+        Assert.Equal(0, plan.FitToHeight);
+    }
+
+    [Fact]
+    public void 第一百二十行有图表或图片时不得按数据行数压成一页高()
+    {
+        var rows = string.Concat(Enumerable.Range(1, 4)
+            .Select(row => $"<row r=\"{row}\"><c r=\"A{row}\"><v>{row}</v></c><c r=\"B{row}\"><v>{row * 100}</v></c></row>"));
+        var plan = Analyze($"""
+            <sheetData>{rows}</sheetData>
+            <drawing/>
+            """, new SheetBounds(1, 120, 1, 2, false));
+
+        Assert.Equal(1, plan.FitToWidth);
+        Assert.Equal(0, plan.FitToHeight);
     }
 
     [Fact]

@@ -54,7 +54,10 @@ public sealed class A4PageLayoutAnalyzer
         var usableWidth = portrait ? PortraitUsableWidth : LandscapeUsableWidth;
         var usableHeight = portrait ? PortraitUsableHeight : LandscapeUsableHeight;
         var effectiveScale = Math.Min(1, usableWidth / scaleWidth);
-        var fitHeight = activeAreas.Count == 1
+        var hasDrawing = sheet.Descendants(Ns + "drawing").Any();
+        // 含图表/图片/印章时保留默认打印范围（不按数据区裁图），且绝不按数据行数硬压一页高。
+        var keepDefaultPrintArea = existingPrintAreas is not { Count: > 0 } && hasDrawing;
+        var fitHeight = !hasDrawing && activeAreas.Count == 1
             && totalHeightPoints * effectiveScale <= usableHeight * ExcelFormattingRules.SinglePageHeightTolerance
             ? 1 : 0;
 
@@ -64,8 +67,6 @@ public sealed class A4PageLayoutAnalyzer
         var prefix = OpenXmlPackageHelper.FormatSheetPrefix(sheetName);
         var (headerStartRow, headerEndRow) = ResolvePrintTitleRows(
             worksheetDoc, sharedStrings, columnAnalysis, existingPrintAreas, activeAreas, cancellationToken);
-        // 原表没有显式打印区且带图表时，保留 Excel 默认打印范围，避免新建打印区把图表裁到纸外。
-        var keepDefaultPrintArea = existingPrintAreas is not { Count: > 0 } && sheet.Element(Ns + "drawing") is not null;
         return new A4PagePlan(portrait ? PageOrientation.Portrait : PageOrientation.Landscape, 1, fitHeight,
             maxAreaWidthPoints, totalHeightPoints, portraitRatio,
             keepDefaultPrintArea

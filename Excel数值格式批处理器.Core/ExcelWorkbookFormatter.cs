@@ -248,6 +248,13 @@ public sealed class ExcelWorkbookFormatter
             else
             {
                 StylesheetRewriter.RewriteRichText(worksheet.Root!.Descendants(Ns + "is"), cancellationToken);
+                if (preserveNumberFormats)
+                {
+                    // 即使整本保留原数字格式，字体已换成新罗马，日期与单位缩放金额仍要防井号。
+                    var requiredWidths = new Dictionary<int, double>();
+                    numberRewriter.RecordPreservedWidths(worksheet, styles, columns, requiredWidths, cancellationToken);
+                    widthProtector.Widen(worksheet, requiredWidths);
+                }
             }
 
             var existingPrintAreas = PrintLayoutRewriter.TryReadExistingPrintAreas(

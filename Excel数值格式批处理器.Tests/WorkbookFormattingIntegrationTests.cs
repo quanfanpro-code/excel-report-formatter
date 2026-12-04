@@ -1267,6 +1267,8 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         Assert.Equal("'窄表'!$1:$3", FindName(names, "0", "_xlnm.Print_Titles").Value);
         var sheetOut = Read(zip, NarrowSheet);
         Assert.Equal("9", Attr(sheetOut.Root!.Element(Ns + "pageSetup")!, "paperSize"));
+        Assert.Equal("0", Attr(sheetOut.Root.Element(Ns + "pageSetup")!, "fitToHeight"));
+        Assert.Equal("1", Attr(sheetOut.Root.Element(Ns + "pageSetup")!, "fitToWidth"));
         Assert.NotNull(sheetOut.Root.Element(Ns + "drawing"));
         new WorkbookIntegrityValidator().Validate(source, output);
     }
@@ -1592,6 +1594,158 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         var index = (int)cell.Attribute("s")!;
         var xf = stylesOut.Root!.Element(Ns + "cellXfs")!.Elements().ElementAt(index);
         Assert.Equal("#,##0.00;-#,##0.00", Attr(stylesOut.Descendants(Ns + "numFmt").Single(node => Attr(node, "numFmtId") == Attr(xf, "numFmtId")), "formatCode"));
+    }
+
+    [Fact]
+    public void 首段金额表头补零金额与复合分摊系数在整表排版中互不误伤()
+    {
+        var source = MakeWorkbook(fileName: "header_guard.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            var styles = Read(archive, Styles);
+            styles.Root!.AddFirst(new XElement(Ns + "numFmts",
+                new XElement(Ns + "numFmt", new XAttribute("numFmtId", 167), new XAttribute("formatCode", "000000"))));
+            var xfs = styles.Root.Element(Ns + "cellXfs")!;
+            var zeroStyle = xfs.Elements().Count();
+            xfs.Add(new XElement(Ns + "xf", new XAttribute("numFmtId", 167), new XAttribute("fontId", 0),
+                new XAttribute("fillId", 0), new XAttribute("borderId", 0), new XAttribute("applyNumberFormat", 1)));
+            xfs.SetAttributeValue("count", xfs.Elements().Count());
+            Write(archive, Styles, styles);
+            Write(archive, NarrowSheet, Document("worksheet", $"""
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>本币金额：人民币</v></c><c r="B1" t="str"><v>备注</v></c></row>
+                  <row r="2"><c r="A2" s="{zeroStyle}"><v>100234</v></c><c r="B2" t="str"><v>甲</v></c></row>
+                  <row r="5"><c r="A5" t="str"><v>科目编码</v></c><c r="B5" t="str"><v>科目名称</v></c>
+                    <c r="C5" t="str"><v>期初余额</v></c><c r="D5" t="str"><v>成本分摊系数</v></c>
+                    <c r="E5" t="str"><v>分摊金额</v></c></row>
+                  <row r="6"><c r="A6"><v>1001</v></c><c r="B6" t="str"><v>库存现金</v></c>
+                    <c r="C6"><v>1000</v></c><c r="D6"><v>0.0049</v></c><c r="E6"><v>490000</v></c></row>
+                </sheetData>
+                """));
+        }
+
+        var output = Path.Combine(directory, "header_guard_out.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
+
+        using var zip = ZipFile.OpenRead(output);
+        var narrow = Read(zip, NarrowSheet);
+        var stylesOut = Read(zip, Styles);
+        var amountId = Attr(Assert.Single(stylesOut.Descendants(Ns + "numFmt"),
+            node => Attr(node, "formatCode") == "#,##0.00;-#,##0.00"), "numFmtId");
+        Assert.Equal((amountId, "right"), CellFormat(narrow, stylesOut, "A2"));
+        Assert.Equal("0", CellFormat(narrow, stylesOut, "A6").Format);
+        Assert.Equal("0", CellFormat(narrow, stylesOut, "D6").Format);
+        Assert.Equal((amountId, "right"), CellFormat(narrow, stylesOut, "C6"));
+        Assert.Equal((amountId, "right"), CellFormat(narrow, stylesOut, "E6"));
+        new WorkbookIntegrityValidator().Validate(source, output);
+    }
+
+    [Fact]
+    public void 表前只有日期和单位时业务表头仍正常排版()
+    {
+        var source = MakeWorkbook(fileName: "preheader_date_unit.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            Write(archive, NarrowSheet, Document("worksheet", """
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>日期</v></c><c r="B1" t="str"><v>2025-12-31</v></c>
+                    <c r="C1" t="str"><v>单位</v></c><c r="D1" t="str"><v>元</v></c></row>
+                  <row r="2"><c r="A2" t="str"><v>科目编码</v></c><c r="B2" t="str"><v>科目名称</v></c>
+                    <c r="C2" t="str"><v>期初余额</v></c><c r="D2" t="str"><v>分摊系数</v></c>
+                    <c r="E2" t="str"><v>分摊金额</v></c></row>
+                  <row r="3"><c r="A3"><v>1001</v></c><c r="B3" t="str"><v>库存现金</v></c>
+                    <c r="C3"><v>1000</v></c><c r="D3"><v>0.0049</v></c><c r="E3"><v>490000</v></c></row>
+                </sheetData>
+                """));
+        }
+
+        var output = Path.Combine(directory, "preheader_date_unit_out.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
+
+        using var zip = ZipFile.OpenRead(output);
+        var narrow = Read(zip, NarrowSheet);
+        var stylesOut = Read(zip, Styles);
+        var amountId = Attr(Assert.Single(stylesOut.Descendants(Ns + "numFmt"),
+            node => Attr(node, "formatCode") == "#,##0.00;-#,##0.00"), "numFmtId");
+        Assert.Equal("0", CellFormat(narrow, stylesOut, "A3").Format);
+        Assert.Equal("0", CellFormat(narrow, stylesOut, "D3").Format);
+        Assert.Equal((amountId, "right"), CellFormat(narrow, stylesOut, "C3"));
+        Assert.Equal((amountId, "right"), CellFormat(narrow, stylesOut, "E3"));
+        new WorkbookIntegrityValidator().Validate(source, output);
+    }
+
+    [Fact]
+    public void 首列直接以具体年度开头时一二三仍按金额排版()
+    {
+        var source = MakeWorkbook(fileName: "year_first.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            Write(archive, NarrowSheet, Document("worksheet", """
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>2025年度</v></c><c r="B1" t="str"><v>2024年度</v></c></row>
+                  <row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>100</v></c></row>
+                  <row r="3"><c r="A3"><v>2</v></c><c r="B3"><v>200</v></c></row>
+                  <row r="4"><c r="A4"><v>3</v></c><c r="B4"><v>300</v></c></row>
+                </sheetData>
+                """));
+        }
+
+        var output = Path.Combine(directory, "year_first_out.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
+
+        using var zip = ZipFile.OpenRead(output);
+        var narrow = Read(zip, NarrowSheet);
+        var stylesOut = Read(zip, Styles);
+        var amountId = Attr(Assert.Single(stylesOut.Descendants(Ns + "numFmt"),
+            node => Attr(node, "formatCode") == "#,##0.00;-#,##0.00"), "numFmtId");
+        Assert.All(new[] { "A2", "A3", "A4", "B2", "B3", "B4" },
+            address => Assert.Equal((amountId, "right"), CellFormat(narrow, stylesOut, address)));
+        new WorkbookIntegrityValidator().Validate(source, output);
+    }
+
+    [Fact]
+    public void 依赖显示格式公式保护时十二磅日期列仍按字体拓宽防井号()
+    {
+        var source = MakeWorkbook(fileName: "cell_date_width.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            var styles = Read(archive, Styles);
+            var fonts = styles.Root!.Element(Ns + "fonts")!;
+            fonts.Add(new XElement(Ns + "font",
+                new XElement(Ns + "sz", new XAttribute("val", 12)),
+                new XElement(Ns + "name", new XAttribute("val", "宋体"))));
+            fonts.SetAttributeValue("count", fonts.Elements().Count());
+            var fontIndex = fonts.Elements().Count() - 1;
+            var xfs = styles.Root.Element(Ns + "cellXfs")!;
+            var dateStyle = xfs.Elements().Count();
+            xfs.Add(new XElement(Ns + "xf", new XAttribute("numFmtId", 14), new XAttribute("fontId", fontIndex),
+                new XAttribute("fillId", 0), new XAttribute("borderId", 0),
+                new XAttribute("applyNumberFormat", 1), new XAttribute("applyFont", 1)));
+            xfs.SetAttributeValue("count", xfs.Elements().Count());
+            Write(archive, Styles, styles);
+            Write(archive, NarrowSheet, Document("worksheet", $"""
+                <cols><col min="2" max="2" width="8" customWidth="1"/></cols>
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>日期</v></c></row>
+                  <row r="2"><c r="A2" t="str"><v>甲</v></c><c r="B2" s="{dateStyle}"><v>45292</v></c>
+                    <c r="D2"><f>CELL("format",B2)</f></c></row>
+                </sheetData>
+                """));
+        }
+
+        var output = Path.Combine(directory, "cell_date_width_out.xlsx");
+        var result = new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
+
+        Assert.Equal(0, result.FormattedCellCount);
+        Assert.Contains("依赖显示格式的公式", Assert.Single(result.Warnings));
+        using var zip = ZipFile.OpenRead(output);
+        var narrow = Read(zip, NarrowSheet);
+        var stylesOut = Read(zip, Styles);
+        Assert.Equal("14", CellFormat(narrow, stylesOut, "B2").Format);
+        var column = Assert.Single(narrow.Root!.Element(Ns + "cols")!.Elements(Ns + "col"),
+            node => (int)node.Attribute("min")! <= 2 && (int)node.Attribute("max")! >= 2);
+        Assert.True((double)column.Attribute("width")! >= 14.5, $"日期列宽不足：{column.Attribute("width")}");
+        new WorkbookIntegrityValidator().Validate(source, output);
     }
 
     [Theory]

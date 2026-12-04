@@ -275,6 +275,11 @@ public class ExcelFormattingRulesTests
     [InlineData("银行账号", true)]
     [InlineData("分摊金额", false)]
     [InlineData("分摊系数金额", false)]
+    [InlineData("成本分摊系数", true)]
+    [InlineData("费用分摊系数", true)]
+    [InlineData("收入确认年限", true)]
+    [InlineData("成本金额", false)]
+    [InlineData("费用合计", false)]
     [InlineData("所属年度", true)]
     [InlineData("会计年度", true)]
     [InlineData("年份", true)]
@@ -312,6 +317,19 @@ public class ExcelFormattingRulesTests
     public void 纯前导补零编号格式应被识别并保护(string? format, bool expected)
     {
         Assert.Equal(expected, ExcelFormattingRules.IsZeroPaddedNumberFormat(format));
+    }
+
+    [Theory]
+    [InlineData("2025年度", true)]
+    [InlineData("2024年", true)]
+    [InlineData("2025年度（审定）", true)]
+    [InlineData("年度", false)]
+    [InlineData("所属年度", false)]
+    [InlineData("项目", false)]
+    [InlineData(null, false)]
+    public void 具体四位年份列名应识别为横向年度金额列(string? text, bool expected)
+    {
+        Assert.Equal(expected, ExcelFormattingRules.ContainsSpecificYearLabel(text));
     }
 
     [Theory]

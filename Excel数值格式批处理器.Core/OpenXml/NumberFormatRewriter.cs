@@ -55,7 +55,7 @@ public sealed class NumberFormatRewriter
             existing.TryAdd(stylesByIndex[i], i);
         }
 
-        var mappedStyles = new Dictionary<int, int>();
+        var mappedStyles = new Dictionary<(int Index, CellFormatAction Action), int>();
         var formatDecisions = new Dictionary<int, CellFormatDecision>();
         var formatted = 0;
         var rowIndex = 0;
@@ -90,19 +90,7 @@ public sealed class NumberFormatRewriter
 
                 if (!formatDecisions.TryGetValue(index, out var decision))
                 {
-                    var style = stylesByIndex[index];
-                    var numFmt = GetEffectiveNumberFormat(style, parentStyles);
-                    var code = formatCodes.GetValueOrDefault(numFmt);
-                    var action = IsDateStyle(numFmt, code)
-                        ? CellFormatAction.Skip
-                        : ExcelFormattingRules.IsHiddenNumberFormat(code) || ExcelFormattingRules.IsZeroPaddedNumberFormat(code)
-                            ? CellFormatAction.Skip
-                            : ExcelFormattingRules.HasLiteralPercentSign(code) || ExcelFormattingRules.HasUnitScalingCommas(code)
-                                ? CellFormatAction.PreserveAlign
-                                : ExcelFormattingRules.IsBuiltInPercentageFormatId(numFmt) || ExcelFormattingRules.IsPercentageNumberFormat(code)
-                                    ? CellFormatAction.Percentage
-                                    : CellFormatAction.Amount;
-                    decision = new CellFormatDecision(action, numFmt, code);
+                    decision = ResolveDecision(stylesByIndex[index], parentStyles, formatCodes);
                     formatDecisions.Add(index, decision);
                 }
 
@@ -111,12 +99,20 @@ public sealed class NumberFormatRewriter
                     continue;
                 }
 
+                // 纯补零格式只保护凭证号、编码等非金额列；列头明确是金额/收入金额/余额时仍按金额列排版。
+                var action = decision.Action;
+                if (action == CellFormatAction.Skip && decision.ZeroPadded
+                    && IsExplicitMonetaryColumn(columnAnalysis, headerBlock, column))
+                {
+                    action = CellFormatAction.Amount;
+                }
+
                 var excluded = excludedColumns.Contains(column);
-                if (decision.Action is CellFormatAction.Amount or CellFormatAction.Percentage)
+                if (action is CellFormatAction.Amount or CellFormatAction.Percentage)
                 {
                     if (!excluded)
                     {
-                        RecordRequiredWidth(requiredColumnWidths, column, cell, decision.Action == CellFormatAction.Percentage,
+                        RecordRequiredWidth(requiredColumnWidths, column, cell, action == CellFormatAction.Percentage,
                             stylesByIndex[index], parentStyles, styles);
                     }
                 }
@@ -131,14 +127,14 @@ public sealed class NumberFormatRewriter
                     continue;
                 }
 
-                if (!mappedStyles.TryGetValue(index, out var targetIndex))
+                if (!mappedStyles.TryGetValue((index, action), out var targetIndex))
                 {
                     targetIndex = index;
-                    if (decision.Action != CellFormatAction.Skip)
+                    if (action != CellFormatAction.Skip)
                     {
                         var style = stylesByIndex[index];
                         var clone = new XElement(style);
-                        clone.SetAttributeValue("numFmtId", decision.Action switch
+                        clone.SetAttributeValue("numFmtId", action switch
                         {
                             CellFormatAction.PreserveAlign => GetEffectiveNumberFormat(style, parentStyles),
                             CellFormatAction.Percentage => PercentageFormatId,
@@ -172,7 +168,7 @@ public sealed class NumberFormatRewriter
                         }
                     }
 
-                    mappedStyles.Add(index, targetIndex);
+                    mappedStyles.Add((index, action), targetIndex);
                 }
 
                 if (targetIndex != index)
@@ -287,6 +283,91 @@ public sealed class NumberFormatRewriter
         }
     }
 
+    /// <summary>
+    /// 整本保留原数字格式时只做列宽检查：日期与单位缩放金额换字体后同样不能显示为井号。
+    /// </summary>
+    public void RecordPreservedWidths(XDocument worksheetDoc, XDocument stylesDoc, ColumnAnalysisResult columnAnalysis,
+        IDictionary<int, double> requiredColumnWidths, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var styles = stylesDoc.Root!;
+        var formatCodes = new Dictionary<int, string>();
+        foreach (var format in styles.Element(Ns + "numFmts")?.Elements(Ns + "numFmt") ?? [])
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            formatCodes[(int)format.Attribute("numFmtId")!] = (string)format.Attribute("formatCode")!;
+        }
+
+        var xfs = styles.Element(Ns + "cellXfs");
+        if (xfs is null)
+        {
+            return;
+        }
+
+        var parentStyles = styles.Element(Ns + "cellStyleXfs")?.Elements(Ns + "xf").ToArray() ?? [];
+        var stylesByIndex = xfs.Elements(Ns + "xf").ToList();
+        var decisions = new Dictionary<int, CellFormatDecision>();
+        var rowIndex = 0;
+        foreach (var row in OpenXmlPackageHelper.EnumerateAllRows(worksheetDoc.Root!))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            rowIndex = OpenXmlPackageHelper.ResolveRowIndex(row, rowIndex);
+            if (rowIndex <= columnAnalysis.HeaderEndRow)
+            {
+                continue;
+            }
+
+            var column = 0;
+            foreach (var cell in OpenXmlPackageHelper.EnumerateAllCells(row))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                column = OpenXmlPackageHelper.ResolveColumnIndex(cell, column);
+                if (!IsNumeric(cell))
+                {
+                    continue;
+                }
+
+                var index = (int?)cell.Attribute("s") ?? 0;
+                if (index < 0 || index >= stylesByIndex.Count)
+                {
+                    continue;
+                }
+
+                if (!decisions.TryGetValue(index, out var decision))
+                {
+                    decision = ResolveDecision(stylesByIndex[index], parentStyles, formatCodes);
+                    decisions.Add(index, decision);
+                }
+
+                RecordPreservedWidth(requiredColumnWidths, column, cell, decision, stylesByIndex[index], parentStyles, styles);
+            }
+        }
+    }
+
+    private static CellFormatDecision ResolveDecision(XElement style, XElement[] parentStyles,
+        IReadOnlyDictionary<int, string> formatCodes)
+    {
+        var numFmt = GetEffectiveNumberFormat(style, parentStyles);
+        var code = formatCodes.GetValueOrDefault(numFmt);
+        var action = IsDateStyle(numFmt, code)
+            ? CellFormatAction.Skip
+            : ExcelFormattingRules.IsHiddenNumberFormat(code) || ExcelFormattingRules.IsZeroPaddedNumberFormat(code)
+                ? CellFormatAction.Skip
+                : ExcelFormattingRules.HasLiteralPercentSign(code) || ExcelFormattingRules.HasUnitScalingCommas(code)
+                    ? CellFormatAction.PreserveAlign
+                    : ExcelFormattingRules.IsBuiltInPercentageFormatId(numFmt) || ExcelFormattingRules.IsPercentageNumberFormat(code)
+                        ? CellFormatAction.Percentage
+                        : CellFormatAction.Amount;
+        return new CellFormatDecision(action, numFmt, code, ExcelFormattingRules.IsZeroPaddedNumberFormat(code));
+    }
+
+    private static bool IsExplicitMonetaryColumn(ColumnAnalysisResult columnAnalysis, HeaderBlock? headerBlock, int column)
+    {
+        var headers = headerBlock?.ColumnHeaders ?? columnAnalysis.ColumnHeaders;
+        return headers.TryGetValue(column, out var headerText)
+            && ExcelFormattingRules.IsExplicitMonetaryHeaderText(headerText);
+    }
+
     private static void RecordRequiredWidth(IDictionary<int, double>? requiredColumnWidths, int column,
         XElement cell, bool percentage, XElement style, XElement[] parentStyles, XElement stylesRoot)
     {
@@ -349,11 +430,12 @@ public sealed class NumberFormatRewriter
         {
             length = isDate
                 ? EstimateDateFormatLength(decision.NumberFormatCode, decision.NumberFormatId)
-                : (value / Math.Pow(1000, scalingCommas)).ToString("#,##0.00;-#,##0.00", CultureInfo.InvariantCulture).Length;
+                : EstimateScaledNumberLength(decision.NumberFormatCode, value, scalingCommas);
         }
         else if (cell.Element(Ns + "f") is not null)
         {
-            length = isDate ? 12 : 14;
+            var (decimals, literalWidth) = MeasureNumberFormatText(decision.NumberFormatCode);
+            length = isDate ? 12 : Math.Max(14, 10 + decimals + literalWidth);
         }
         else
         {
@@ -364,6 +446,106 @@ public sealed class NumberFormatRewriter
             * ReadFontScale(style, parentStyles, stylesRoot));
         requiredColumnWidths[column] = Math.Max(requiredColumnWidths.TryGetValue(column, out var existing) ? existing : 0, width);
     }
+
+    /// <summary>
+    /// 按格式码的实际小数位数与引号/转义文字宽度估算缩放金额的显示长度，中文按两个字符宽计算。
+    /// </summary>
+    private static int EstimateScaledNumberLength(string? format, double value, int scalingCommas)
+    {
+        var (decimals, literalWidth) = MeasureNumberFormatText(format);
+        var scaled = value / Math.Pow(1000, scalingCommas);
+        var text = scaled.ToString(decimals > 0 ? $"N{decimals}" : "N0", CultureInfo.InvariantCulture);
+        return text.Length + literalWidth;
+    }
+
+    /// <summary>
+    /// 读取格式码中实际小数位数和可见字面文字宽度；颜色、条件与缩放逗号不参与显示宽度。
+    /// </summary>
+    private static (int Decimals, int LiteralWidth) MeasureNumberFormatText(string? format)
+    {
+        if (string.IsNullOrWhiteSpace(format))
+        {
+            return (2, 0);
+        }
+
+        var maxDecimals = 0;
+        var maxLiteralWidth = 0;
+        foreach (var section in ExcelFormattingRules.SplitFormatSections(format))
+        {
+            var decimals = 0;
+            var literalWidth = 0;
+            for (var i = 0; i < section.Length; i++)
+            {
+                var character = section[i];
+                if (character == '\\')
+                {
+                    if (i + 1 < section.Length)
+                    {
+                        literalWidth += DisplayWidth(section[i + 1]);
+                    }
+
+                    i++;
+                }
+                else if (character is '_' or '*')
+                {
+                    i++;
+                }
+                else if (character == '"')
+                {
+                    var end = section.IndexOf('"', i + 1);
+                    if (end < 0)
+                    {
+                        break;
+                    }
+
+                    for (var j = i + 1; j < end; j++)
+                    {
+                        literalWidth += DisplayWidth(section[j]);
+                    }
+
+                    i = end;
+                }
+                else if (character == '[')
+                {
+                    var end = section.IndexOf(']', i + 1);
+                    if (end < 0)
+                    {
+                        break;
+                    }
+
+                    // 颜色和条件不显示；货币符号如 [$¥-804] 需要显示。
+                    var token = section[(i + 1)..end];
+                    if (token.StartsWith('$'))
+                    {
+                        literalWidth += Math.Max(1, token.Length - 1);
+                    }
+
+                    i = end;
+                }
+                else if (character == '.')
+                {
+                    var digits = 0;
+                    while (i + 1 + digits < section.Length && section[i + 1 + digits] is '0' or '#' or '?')
+                    {
+                        digits++;
+                    }
+
+                    decimals = Math.Max(decimals, digits);
+                }
+                else if (character is not ('0' or '#' or '?' or ',' or ';' or ' '))
+                {
+                    literalWidth += DisplayWidth(character);
+                }
+            }
+
+            maxDecimals = Math.Max(maxDecimals, decimals);
+            maxLiteralWidth = Math.Max(maxLiteralWidth, literalWidth);
+        }
+
+        return (maxDecimals, maxLiteralWidth);
+    }
+
+    private static int DisplayWidth(char character) => char.IsAscii(character) ? 1 : 2;
 
     /// <summary>按日期格式中的年月日与文字标记估算显示文本长度，无法解析时按常见日期保守取值。</summary>
     private static int EstimateDateFormatLength(string? format, int numFmtId)
@@ -396,7 +578,11 @@ public sealed class NumberFormatRewriter
                     break;
                 }
 
-                length += end - i - 1;
+                for (var j = i + 1; j < end; j++)
+                {
+                    length += DisplayWidth(format[j]);
+                }
+
                 i = end + 1;
                 continue;
             }
@@ -435,7 +621,7 @@ public sealed class NumberFormatRewriter
                 continue;
             }
 
-            length++;
+            length += DisplayWidth(character);
             i++;
         }
 
@@ -522,5 +708,6 @@ public sealed class NumberFormatRewriter
         Amount
     }
 
-    private readonly record struct CellFormatDecision(CellFormatAction Action, int NumberFormatId, string? NumberFormatCode);
+    private readonly record struct CellFormatDecision(
+        CellFormatAction Action, int NumberFormatId, string? NumberFormatCode, bool ZeroPadded = false);
 }

@@ -7,8 +7,9 @@
    - 显示精度样本 1 张表：启用“以显示精度为准”的比例分摊与公式；
    - 实务加固样本包括局部隐藏的负数和二十八磅长金额；
    - 两份格式依赖样本分别验证工作表中的公式和名称管理器中的公式；
-   - 实务复核样本 6 张表：带图表默认打印范围、横向年度金额、表前信息行与补零编号、
-     分摊系数、千元与日期换字体防井号、主题色页眉页脚。
+   - 实务复核样本 8 张表：第 120 行带图表默认打印范围、横向年度金额、表前信息行与补零编号、
+     成本分摊系数、千元与日期换字体防井号、主题色页眉页脚、表前日期单位、首列具体年度；
+   - 格式保护宽度样本 2 张表：CELL 公式保护下四位小数千元与十二磅日期列宽、复合系数。
 2. 调用仓库内当前编译的 Excel数值格式批处理器.Core 引擎完成排版；
 3. 校验排版后的单元格格式、对齐继承、打印设置、单位缩放、列宽与页眉页脚；
 4. 默认严格模式：缺少 officecli、Microsoft Excel 自动化或 PDF 字体检查依赖时直接以非零退出码失败；
@@ -63,6 +64,9 @@ NAMED_CELL_OUT = OUT_DIR / "公开格式依赖定义名_已排版.xlsx"
 V216_SRC = OUT_DIR / "公开实务复核_源表.xlsx"
 V216_OUT = OUT_DIR / "公开实务复核_已排版.xlsx"
 V216_PDF = OUT_DIR / "公开实务复核_已排版.pdf"
+V217_SRC = OUT_DIR / "公开格式保护宽度_源表.xlsx"
+V217_OUT = OUT_DIR / "公开格式保护宽度_已排版.xlsx"
+V217_PDF = OUT_DIR / "公开格式保护宽度_已排版.pdf"
 
 NS_S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 NS_MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -343,7 +347,8 @@ def build_v216_sample(path: Path) -> None:
     chart.title = "各月费用分析"
     chart.add_data(Reference(ws1, min_col=2, min_row=1, max_row=4), titles_from_data=True)
     chart.set_categories(Reference(ws1, min_col=1, min_row=2, max_row=4))
-    ws1.add_chart(chart, "A7")
+    # 图表放在第 120 行：排版后只限制一页宽、不限制页高，数据页字体不得被压到几磅。
+    ws1.add_chart(chart, "A120")
 
     # 表 2：横向年度对比的金额列。
     ws2 = wb.create_sheet("横向年度金额")
@@ -356,17 +361,17 @@ def build_v216_sample(path: Path) -> None:
     for column, value in enumerate(["编制单位", "公开样本单位", "日期", "2025-12-31", "币种", "人民币", "单位", "元"], 1):
         ws3.cell(1, column, value)
     for column, value in enumerate(
-        ["科目编码", "科目名称", "期初余额", "借方发生额", "贷方发生额", "期末余额", "凭证字号", "会计年月", "单据号"], 1
+        ["科目编码", "科目名称", "期初余额", "借方发生额", "贷方发生额", "期末余额", "凭证字号", "会计年月", "单据号", "金额"], 1
     ):
         ws3.cell(2, column, value)
-    for column, value in enumerate([1001, "库存现金", 1000, 500, 200, 1300, 1002, 202511, 1002], 1):
+    for column, value in enumerate([1001, "库存现金", 1000, 500, 200, 1300, 1002, 202511, 1002, 100234], 1):
         cell = ws3.cell(3, column, value)
-        if column in (7, 9):
+        if column in (7, 9, 10):
             cell.number_format = "000000"
 
-    # 表 4：分摊系数不是金额列，分摊金额仍按金额排版。
+    # 表 4：复合词“成本分摊系数”不是金额列，分摊金额仍按金额排版。
     ws4 = wb.create_sheet("分摊系数")
-    ws4["A1"], ws4["B1"], ws4["C1"] = "项目", "分摊系数", "分摊金额"
+    ws4["A1"], ws4["B1"], ws4["C1"] = "项目", "成本分摊系数", "分摊金额"
     ws4["A2"], ws4["B2"], ws4["C2"] = "甲", 0.0049, 490000
 
     # 表 5：保留原格式的千元金额与日期在换字体后不得变成井号。
@@ -389,6 +394,51 @@ def build_v216_sample(path: Path) -> None:
     ws6.oddHeader.center.text = "&K05+000审计复核页眉"
     ws6.oddFooter.center.text = "&K04-025审计复核页脚"
     ws6.firstHeader.center.text = "&&K05+000字面量"
+
+    # 表 7：表前只有日期和单位时，下方业务表头仍应胜出。
+    ws7 = wb.create_sheet("表前日期单位")
+    for column, value in enumerate(["日期", "2025-12-31", "单位", "元"], 1):
+        ws7.cell(1, column, value)
+    for column, value in enumerate(["科目编码", "科目名称", "期初余额", "分摊系数", "分摊金额"], 1):
+        ws7.cell(2, column, value)
+    for column, value in enumerate([1001, "库存现金", 1000, 0.0049, 490000], 1):
+        ws7.cell(3, column, value)
+
+    # 表 8：首列直接以具体年度开头，数据恰好为 1、2、3 也不得当作序号。
+    ws8 = wb.create_sheet("首列具体年度")
+    ws8["A1"], ws8["B1"] = "2025年度", "2024年度"
+    for row in range(2, 5):
+        ws8.cell(row, 1, row - 1)
+        ws8.cell(row, 2, (row - 1) * 100)
+
+    wb.save(path)
+
+
+def build_v217_sample(path: Path) -> None:
+    wb = openpyxl.Workbook()
+
+    # 表 1：CELL 公式保护整本原格式，四位小数加千元后缀和十二磅日期仍要按显示宽度拓宽。
+    ws1 = wb.active
+    ws1.title = "格式保护宽度"
+    ws1["A1"], ws1["B1"], ws1["C1"] = "项目", "金额（千元）", "日期"
+    ws1["A2"] = "甲"
+    ws1["B2"] = 1234567890.1234
+    ws1["B2"].number_format = '#,##0.0000,"千元"'
+    ws1["C2"] = datetime(2025, 12, 31)
+    ws1["C2"].number_format = "yyyy-mm-dd"
+    ws1["B2"].font = Font(name="微软雅黑", size=12)
+    ws1["C2"].font = Font(name="微软雅黑", size=12)
+    ws1.column_dimensions["B"].width = 8
+    ws1.column_dimensions["C"].width = 8
+    # 依赖显示格式的公式会让核心引擎整本保留原数字格式。
+    ws1["E2"] = '=CELL("format",B2)'
+
+    # 表 2：复合系数与年限、编号列保持原值，分摊金额仍按金额排版。
+    ws2 = wb.create_sheet("复合系数")
+    ws2["A1"], ws2["B1"], ws2["C1"], ws2["D1"], ws2["E1"] = (
+        "项目", "成本分摊系数", "费用分摊系数", "收入确认年限", "分摊金额"
+    )
+    ws2["A2"], ws2["B2"], ws2["C2"], ws2["D2"], ws2["E2"] = ("甲", 0.0049, 0.0051, 10, 490000)
 
     wb.save(path)
 
@@ -669,8 +719,26 @@ def verify_v216_sample(path: Path) -> None:
         assert meta[coord].number_format == "#,##0.00;-#,##0.00", (
             f"科目余额金额未格式化: {coord}={meta[coord].number_format}"
         )
+    assert meta["J3"].number_format == "#,##0.00;-#,##0.00", (
+        f"明确金额列补零格式未按金额排版: J3={meta['J3'].number_format}"
+    )
+
+    pre_header = wb["表前日期单位"]
+    assert pre_header["A3"].number_format == "General", f"科目编码被误改: {pre_header['A3'].number_format}"
+    assert pre_header["D3"].number_format == "General", f"分摊系数被误改: {pre_header['D3'].number_format}"
+    for coord in ("C3", "E3"):
+        assert pre_header[coord].number_format == "#,##0.00;-#,##0.00", (
+            f"表前日期单位行压过了业务表头: {coord}={pre_header[coord].number_format}"
+        )
+
+    year_first = wb["首列具体年度"]
+    for coord in ("A2", "A3", "A4"):
+        assert year_first[coord].number_format == "#,##0.00;-#,##0.00", (
+            f"首列具体年度金额被当作序号跳过: {coord}={year_first[coord].number_format}"
+        )
 
     allocation = wb["分摊系数"]
+    assert allocation["B1"].value == "成本分摊系数"
     assert allocation["B2"].number_format == "General", f"分摊系数被误改: {allocation['B2'].number_format}"
     assert allocation["C2"].number_format == "#,##0.00;-#,##0.00", (
         f"分摊金额未格式化: {allocation['C2'].number_format}"
@@ -697,6 +765,15 @@ def verify_v216_sample(path: Path) -> None:
             f"图表表重复表头错误: {names.get(('_xlnm.Print_Titles', '0'))}"
         )
 
+        chart_setup = ET.fromstring(z.read("xl/worksheets/sheet1.xml")).find(f"{{{NS_S}}}pageSetup")
+        assert chart_setup is not None
+        assert chart_setup.attrib.get("fitToWidth") == "1", (
+            f"带图表工作表未限制一页宽: {chart_setup.attrib}"
+        )
+        assert chart_setup.attrib.get("fitToHeight") == "0", (
+            f"带图表工作表仍被强行压成一页高: {chart_setup.attrib}"
+        )
+
         header_footer = ET.fromstring(z.read("xl/worksheets/sheet6.xml")).find(f"{{{NS_S}}}headerFooter")
         header = header_footer.find(f"{{{NS_S}}}oddHeader").text or ""
         footer = header_footer.find(f"{{{NS_S}}}oddFooter").text or ""
@@ -707,6 +784,32 @@ def verify_v216_sample(path: Path) -> None:
             assert "&&K05+000" in first_header.text, f"双写与号字面量被误删: {first_header.text!r}"
 
     print("V216_XML_CHECKS=PASS")
+
+
+def verify_v217_sample(path: Path, formatted_stdout: str) -> None:
+    assert "依赖显示格式的公式" in formatted_stdout, f"未提示依赖显示格式的公式: {formatted_stdout}"
+    wb = openpyxl.load_workbook(path, data_only=False)
+
+    width_sheet = wb["格式保护宽度"]
+    assert width_sheet["B2"].number_format == '#,##0.0000,"千元"', (
+        f"四位小数千元格式被改写: {width_sheet['B2'].number_format}"
+    )
+    assert width_sheet["C2"].number_format == "yyyy-mm-dd", f"日期格式被改写: {width_sheet['C2'].number_format}"
+    assert width_sheet["E2"].value == '=CELL("format",B2)', f"格式依赖公式被改写: {width_sheet['E2'].value!r}"
+    assert width_sheet.column_dimensions["B"].width >= 19, (
+        f"四位小数加千元后缀列宽不足: {width_sheet.column_dimensions['B'].width}"
+    )
+    assert width_sheet.column_dimensions["C"].width >= 14.5, (
+        f"十二磅日期列宽不足: {width_sheet.column_dimensions['C'].width}"
+    )
+
+    coefficients = wb["复合系数"]
+    for coord in ("B2", "C2", "D2"):
+        assert coefficients[coord].number_format == "General", (
+            f"复合系数或年限被误改: {coord}={coefficients[coord].number_format}"
+        )
+
+    print("V217_XML_CHECKS=PASS")
 
 
 def verify_hard_sample(path: Path) -> None:
@@ -1051,6 +1154,20 @@ def verify_v216_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
             assert meta.Range("G3").Text.strip() == "001002", f"凭证字号显示异常: {meta.Range('G3').Text!r}"
             assert meta.Range("H3").Text.strip() == "202511", f"会计年月显示异常: {meta.Range('H3').Text!r}"
             assert meta.Range("I3").Text.strip() == "001002", f"补零单据号显示异常: {meta.Range('I3').Text!r}"
+            assert meta.Range("J3").Text.strip() == "100,234.00", f"明确金额列补零格式显示异常: {meta.Range('J3').Text!r}"
+
+            pre_header = wb.Worksheets("表前日期单位")
+            assert pre_header.Range("A3").Text.strip() == "1001", f"表前日期单位表科目编码显示异常: {pre_header.Range('A3').Text!r}"
+            assert pre_header.Range("C3").Text.strip() == "1,000.00", f"表前日期单位表期初余额显示异常: {pre_header.Range('C3').Text!r}"
+            assert pre_header.Range("D3").Text.strip() == "0.0049", f"表前日期单位表分摊系数显示异常: {pre_header.Range('D3').Text!r}"
+            assert pre_header.Range("E3").Text.strip() == "490,000.00", f"表前日期单位表分摊金额显示异常: {pre_header.Range('E3').Text!r}"
+
+            year_first = wb.Worksheets("首列具体年度")
+            for row in (2, 3, 4):
+                expected = f"{row - 1}.00"
+                assert year_first.Range(f"A{row}").Text.strip() == expected, (
+                    f"首列具体年度第 {row} 行显示异常: {year_first.Range(f'A{row}').Text!r}"
+                )
 
             allocation = wb.Worksheets("分摊系数")
             assert allocation.Range("B2").Text.strip() == "0.0049", (
@@ -1083,17 +1200,91 @@ def verify_v216_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
 
     doc = pymupdf.open(str(pdf_path))
     text = "\n".join(page.get_text() for page in doc)
+    amount_span_sizes: list[float] = []
+    # 图表工作表固定排在第一张，只看第一页即可隔离它，避免其他表的正常字号掩盖缩字问题。
+    for block in doc[0].get_text("dict")["blocks"]:
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                compact_span = re.sub(r"\s+", "", span.get("text", ""))
+                if "1,200.00" in compact_span or "1,000.00" in compact_span:
+                    amount_span_sizes.append(float(span.get("size", 0)))
     doc.close()
     compact_text = re.sub(r"\s+", "", text)
     assert "###" not in text, "实务复核样本 PDF 仍出现井号"
     assert "各月费用分析" in text, "带图表工作表导出的 PDF 未保留图表标题"
     assert "8,523,512.55" in compact_text, "PDF 未显示横向年度金额"
     assert "001002" in compact_text and "202511" in compact_text, "PDF 未保留补零凭证号或会计年月"
+    assert "100,234.00" in compact_text, "PDF 未将明确金额列的补零格式按金额显示"
     assert "0.0049" in compact_text, "PDF 未保留分摊系数原值"
     assert "490,000.00" in compact_text, "PDF 未显示分摊金额"
     assert "1,234.57" in compact_text and "2025-12-31" in compact_text, "PDF 未显示千元金额或日期"
+    assert amount_span_sizes, "PDF 未找到图表工作表的金额文本"
+    assert min(amount_span_sizes) >= 9, f"第 120 行图表把金额文字压缩到 {min(amount_span_sizes):.2f} 磅"
     assert "审计复核页眉" in text and "05+000" not in text, "PDF 主题色页眉未正确渲染"
     print("V216_PDF_CHECK=PASS")
+
+
+def verify_v217_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
+    if not require_python_dependency("win32com.client", "V217_EXCEL_COM_CHECK"):
+        return
+    if not require_python_dependency("pymupdf", "V217_PDF_CHECK"):
+        return
+
+    import win32com.client  # type: ignore
+    import pymupdf  # type: ignore
+
+    excel = win32com.client.DispatchEx("Excel.Application")
+    excel.Visible = False
+    excel.DisplayAlerts = False
+    try:
+        wb = excel.Workbooks.Open(str(xlsx_path), ReadOnly=True)
+        try:
+            width_sheet = wb.Worksheets("格式保护宽度")
+            scaling_text = width_sheet.Range("B2").Text.strip()
+            date_text = width_sheet.Range("C2").Text.strip()
+            assert "#" not in scaling_text and "1,234,567.8901" in scaling_text, (
+                f"四位小数千元显示异常: {scaling_text!r}"
+            )
+            assert "#" not in date_text and date_text == "2025-12-31", f"十二磅日期显示异常: {date_text!r}"
+            coefficients = wb.Worksheets("复合系数")
+            assert coefficients.Range("B2").Text.strip() == "0.0049", (
+                f"成本分摊系数显示异常: {coefficients.Range('B2').Text!r}"
+            )
+            assert coefficients.Range("C2").Text.strip() == "0.0051", (
+                f"费用分摊系数显示异常: {coefficients.Range('C2').Text!r}"
+            )
+
+            if pdf_path.exists():
+                pdf_path.unlink()
+            wb.ExportAsFixedFormat(0, str(pdf_path))
+        finally:
+            wb.Close(SaveChanges=False)
+    finally:
+        excel.Quit()
+    print("V217_EXCEL_COM_CHECK=PASS")
+
+    doc = pymupdf.open(str(pdf_path))
+    text = "\n".join(page.get_text() for page in doc)
+    amount_sizes: list[float] = []
+    date_sizes: list[float] = []
+    for page in doc:
+        for block in page.get_text("dict")["blocks"]:
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    compact_span = re.sub(r"\s+", "", span.get("text", ""))
+                    if "1,234,567.8901" in compact_span:
+                        amount_sizes.append(float(span.get("size", 0)))
+                    if "2025-12-31" in compact_span:
+                        date_sizes.append(float(span.get("size", 0)))
+    doc.close()
+    compact_text = re.sub(r"\s+", "", text)
+    assert "###" not in text, "格式保护宽度样本 PDF 仍出现井号"
+    assert "1,234,567.8901" in compact_text, "PDF 未显示四位小数千元金额"
+    assert "2025-12-31" in compact_text, "PDF 未显示十二磅日期"
+    assert "0.0049" in compact_text and "0.0051" in compact_text, "PDF 未保留复合分摊系数"
+    assert amount_sizes and min(amount_sizes) >= 9, f"千元金额字体被压缩: {amount_sizes}"
+    assert date_sizes and min(date_sizes) >= 9, f"日期字体被压缩: {date_sizes}"
+    print("V217_PDF_CHECK=PASS")
 
 
 def verify_cell_formula_excel(src: Path, dst: Path, *, use_defined_name: bool) -> None:
@@ -1171,6 +1362,7 @@ def main() -> None:
     build_precision_sample(PRECISION_SRC)
     build_hard_sample(HARD_SRC)
     build_v216_sample(V216_SRC)
+    build_v217_sample(V217_SRC)
     build_alt_branch_sample(ALT_SRC)
     build_cell_formula_sample(CELL_SRC, use_defined_name=False)
     build_cell_formula_sample(NAMED_CELL_SRC, use_defined_name=True)
@@ -1181,6 +1373,7 @@ def main() -> None:
     precision_stdout = run_core_formatter(csproj, PRECISION_SRC, PRECISION_OUT)
     run_core_formatter(csproj, HARD_SRC, HARD_OUT)
     run_core_formatter(csproj, V216_SRC, V216_OUT)
+    v217_stdout = run_core_formatter(csproj, V217_SRC, V217_OUT)
     cell_stdout = run_core_formatter(csproj, CELL_SRC, CELL_OUT)
     named_cell_stdout = run_core_formatter(csproj, NAMED_CELL_SRC, NAMED_CELL_OUT)
     run_core_formatter_expect_skip(csproj, ALT_SRC, ALT_OUT)
@@ -1190,10 +1383,11 @@ def main() -> None:
     verify_precision_sample(PRECISION_OUT, precision_stdout)
     verify_hard_sample(HARD_OUT)
     verify_v216_sample(V216_OUT)
+    verify_v217_sample(V217_OUT, v217_stdout)
     verify_cell_formula_sample(CELL_OUT, cell_stdout, use_defined_name=False)
     verify_cell_formula_sample(NAMED_CELL_OUT, named_cell_stdout, use_defined_name=True)
 
-    for output in (OUT_XLSX, EDGE_OUT, PRECISION_OUT, HARD_OUT, V216_OUT, CELL_OUT, NAMED_CELL_OUT):
+    for output in (OUT_XLSX, EDGE_OUT, PRECISION_OUT, HARD_OUT, V216_OUT, V217_OUT, CELL_OUT, NAMED_CELL_OUT):
         verify_officecli(output)
 
     verify_excel_and_pdf(OUT_XLSX, OUT_PDF)
@@ -1201,6 +1395,7 @@ def main() -> None:
     verify_precision_excel(PRECISION_OUT)
     verify_hard_excel_and_pdf(HARD_OUT, HARD_PDF)
     verify_v216_excel_and_pdf(V216_OUT, V216_PDF)
+    verify_v217_excel_and_pdf(V217_OUT, V217_PDF)
     verify_cell_formula_excel(CELL_SRC, CELL_OUT, use_defined_name=False)
     verify_cell_formula_excel(NAMED_CELL_SRC, NAMED_CELL_OUT, use_defined_name=True)
     verify_publish_licenses()
