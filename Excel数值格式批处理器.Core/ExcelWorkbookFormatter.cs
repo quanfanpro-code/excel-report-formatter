@@ -36,7 +36,19 @@ public sealed class ExcelWorkbookFormatter
             using (var copy = File.Open(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 ownsTemp = true;
-                source.CopyToAsync(copy, cancellationToken).GetAwaiter().GetResult();
+                var buffer = new byte[64 * 1024];
+                while (true)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var bytesRead = source.Read(buffer, 0, buffer.Length);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (bytesRead == 0)
+                    {
+                        break;
+                    }
+
+                    copy.Write(buffer, 0, bytesRead);
+                }
             }
 
             cancellationToken.ThrowIfCancellationRequested();

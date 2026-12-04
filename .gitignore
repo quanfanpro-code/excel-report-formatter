@@ -22,3 +22,6 @@ publish/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Local independent review logs containing machine-specific paths
+docs/reviews/*independent-review*.md

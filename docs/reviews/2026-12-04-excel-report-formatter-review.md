@@ -93,3 +93,29 @@
 3. **28 表大型审计样本复测**：
    - 耗时 202 ms，`officecli validate` 退出码 0；
    - 本机 Excel 只读打开 0 弹窗，28 张可见表 `bad_a4=[]`、`bad_zeros=[]`、`bad_fit=[]`，导出 56 页 PDF：`non_a4_pdf=[]`，`cjk_fonts=['SimSun']`，`latin_fonts=['TimesNewRomanPS-BoldMT', 'TimesNewRomanPSMT']`。
+
+---
+
+## 六、三轮收口验收与公开可复现脚本落库（v2.0.2，2026-12-04）
+
+针对第二次独立复核指出的剩余 3 点问题，全部完成闭环：
+
+1. **收紧表头数字判定（`HeaderAndColumnAnalyzer.cs`）**：
+   - 将原 `IsHeaderLikeNumber` 拆分为 `IsHeaderYear`（仅 4 位整数年份 `1900..2100`）与 `IsSequentialColumnNumbers`（纯无公式数字且按列序从 1 连续递增 `1, 2, 3...`）；
+   - `FindHeaderRows` 仅接受文本 + `IsHeaderYear`，不再误判无表头首行 `["财务部", "张三", 12, 2024]`；
+   - `ExtendHeader` 仅接受常规/年份子表头，或位于合并父表头正下方的 `IsSequentialColumnNumbers`，彻底阻止合并标题下 `["材料", 12, 8, 30]` 被误吞进表头。
+2. **消除文件复制 sync-over-async（`ExcelWorkbookFormatter.cs`）**：
+   - 替换为 64 KiB 同步分块缓冲复制并在每次读取前后响应 `CancellationToken`。
+3. **补齐文档说明与仓库内一键可复现公开实机验收脚本**：
+   - 在 `README.md` 补齐 ADR-0003 要求的非中文系统字体回退说明；
+   - 新增仓库内公开脚本 `scripts/实机验收公开样本.py`（零涉密客户数据，动态构造 4 表综合边界样本并自动执行 Core 排版、单元格/XML 断言、`officecli validate`、本机 Excel 只读打开、PDF A4 与渲染字体实测；此前涉密 28 表客户样本按隐私规范不提交至公开仓库）。
+
+### 最新实测结果（2026-12-04 实时执行）
+- `dotnet test`：**240 项通过，0 失败，0 跳过**（耗时 470 ms）；
+- `dotnet build -c Release`：**0 警告，0 错误**；
+- `python scripts/实机验收公开样本.py`：
+  - `FORMAT_OK elapsedMs=98 sheets=4 formattedCells=19 bordersTouched=1`
+  - `CELL_AND_XML_CHECKS=PASS`（含表 3 `["材料", 12, 8, 30]` 按金额排版且 `Print_Titles` 仅为 `$1:$1`、表 2 `differentFirst="1"` 首页页脚保留、表 4 隐藏表 `showZeros="0"`）
+  - `OFFICECLI_VALIDATE (exit=0): Validation passed: no errors found.`
+  - `EXCEL_COM_CHECK=PASS (visible_sheets=3)`
+  - `PDF_FONT_A4_CHECK=PASS pages=3 cjk_fonts=['SimSun'] latin_fonts=['TimesNewRomanPS-BoldMT', 'TimesNewRomanPSMT']`

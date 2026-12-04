@@ -120,9 +120,9 @@ public sealed class HeaderAndColumnAnalyzerTests
     public void 数字年份表头应保护序号行次并读出年份列名()
     {
         var worksheet = Worksheet("""
-            <row r="2">
-              <c r="A2" t="str"><v>序号</v></c><c r="B2" t="str"><v>项目</v></c><c r="C2" t="str"><v>行次</v></c>
-              <c r="D2"><v>2024</v></c><c r="E2"><v>2025</v></c>
+            <row r="1">
+              <c r="A1" t="str"><v>序号</v></c><c r="B1" t="str"><v>项目</v></c><c r="C1" t="str"><v>行次</v></c>
+              <c r="D1"><v>2024</v></c><c r="E1"><v>2025</v></c>
             </row>
             <row r="3"><c r="A3"><v>1</v></c><c r="C3"><v>10</v></c><c r="D3"><v>1000</v></c><c r="E3"><v>2000</v></c></row>
             <row r="4"><c r="A4"><v>2</v></c><c r="C4"><v>20</v></c><c r="D4"><v>3000</v></c></row>
@@ -131,21 +131,24 @@ public sealed class HeaderAndColumnAnalyzerTests
 
         var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
 
-        Assert.Equal((2, 2), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Equal((1, 1), (analysis.HeaderStartRow, analysis.HeaderEndRow));
         Assert.Equal([1, 3], analysis.ExcludedColumns.Order());
         Assert.Equal("2024", analysis.ColumnHeaders[4]);
         Assert.Equal("2025", analysis.ColumnHeaders[5]);
     }
 
     [Theory]
-    [InlineData("B1:D1", 2023, 2024, 2025, 2)]
-    [InlineData("B1:D1", 1, 2, 3, 2)]
-    [InlineData(null, 1900, 2024, 2100, 2)]
-    [InlineData(null, 1, 2, 99, 1)]
-    public void 数字子表头按合并关系和年份范围判断(string? merge, int first, int second, int third, int end)
+    [InlineData("各年度支出", "B1:D1", 2023, 2024, 2025, 2)]
+    [InlineData("分栏", "B1:D1", 1, 2, 3, 2)]
+    [InlineData("审核金额", "B1:D1", 12, 8, 30, 1)]
+    [InlineData("审核金额", "B1:D1", 2, 3, 4, 1)]
+    [InlineData("审核金额", "B1:D1", 2, 1, 3, 1)]
+    [InlineData("分年度投资", null, 1900, 2024, 2100, 2)]
+    [InlineData("分栏", null, 1, 2, 3, 1)]
+    public void 数字子表头按合并关系年份范围和栏次顺序判断(string group, string? merge, int first, int second, int third, int end)
     {
         var worksheet = Worksheet($"""
-            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>分年度投资</v></c>
+            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>{group}</v></c>
               {(merge is null ? """<c r="D1" t="str"><v>投资金额</v></c>""" : "")}</row>
             <row r="2"><c r="B2"><v>{first}</v></c><c r="C2"><v>{second}</v></c><c r="D2"><v>{third}</v></c></row>
             <row r="3"><c r="B3"><v>1000</v></c><c r="C3"><v>2000</v></c><c r="D3"><v>3000</v></c></row>
@@ -156,7 +159,7 @@ public sealed class HeaderAndColumnAnalyzerTests
         Assert.Equal((1, end), (analysis.HeaderStartRow, analysis.HeaderEndRow));
         if (end == 2)
         {
-            Assert.Equal(merge is null ? $"{second}" : $"分年度投资 {second}", analysis.ColumnHeaders[3]);
+            Assert.Equal(merge is null ? $"{second}" : $"{group} {second}", analysis.ColumnHeaders[3]);
         }
     }
 
@@ -263,7 +266,8 @@ public sealed class HeaderAndColumnAnalyzerTests
     [InlineData("<v>2024.5</v>", 2025)]
     [InlineData("<v>377821107</v>", 2025)]
     [InlineData("<f>2023+1</f><v>2024</v>", 2025)]
-    public void 含金额小数大额整数或公式缓存值的数据行不是表头(string cellValue, int otherValue)
+    [InlineData("<v>12</v>", 2024)]
+    public void 含小整数小数大额整数或公式缓存值的数据行不是表头(string cellValue, int otherValue)
     {
         var worksheet = Worksheet($"""
             <row r="1"><c r="A1" t="str"><v>财务部</v></c><c r="B1" t="str"><v>张三</v></c>
@@ -273,6 +277,22 @@ public sealed class HeaderAndColumnAnalyzerTests
         var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
 
         Assert.Equal((0, 0), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+    }
+
+    [Theory]
+    [InlineData(12, 8, 30)]
+    [InlineData(1, 2, 3)]
+    public void 合并父表头下混有项目名称的小整数行是数据行(int first, int second, int third)
+    {
+        var worksheet = Worksheet($"""
+            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>审核金额</v></c></row>
+            <row r="2"><c r="A2" t="str"><v>材料</v></c>
+              <c r="B2"><v>{first}</v></c><c r="C2"><v>{second}</v></c><c r="D2"><v>{third}</v></c></row>
+            """, "B1:D1");
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 1), (analysis.HeaderStartRow, analysis.HeaderEndRow));
     }
 
     [Fact]

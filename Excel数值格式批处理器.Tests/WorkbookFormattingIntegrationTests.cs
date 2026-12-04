@@ -102,8 +102,8 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         {
             Write(archive, NarrowSheet, Document("worksheet", """
                 <sheetData>
-                  <row r="2"><c r="A2" t="str"><v>序号</v></c><c r="B2" t="str"><v>项目</v></c>
-                    <c r="C2" t="str"><v>行次</v></c><c r="D2"><v>2024</v></c><c r="E2"><v>2025</v></c></row>
+                  <row r="1"><c r="A1" t="str"><v>序号</v></c><c r="B1" t="str"><v>项目</v></c>
+                    <c r="C1" t="str"><v>行次</v></c><c r="D1"><v>2024</v></c><c r="E1"><v>2025</v></c></row>
                   <row r="3"><c r="A3"><v>1</v></c><c r="C3"><v>10</v></c><c r="D3"><v>1000</v></c><c r="E3"><v>2000</v></c></row>
                   <row r="4"><c r="A4"><v>2</v></c><c r="C4"><v>20</v></c><c r="D4"><v>3000</v></c></row>
                   <row r="5"><c r="A5"><v>3</v></c><c r="C5"><v>30</v></c><c r="D5"><v>4000</v></c></row>
@@ -111,7 +111,7 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
                 """));
             Write(archive, WideSheet, Document("worksheet", """
                 <sheetData>
-                  <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>行次</v></c><c r="C1" t="str"><v>分年度投资</v></c></row>
+                  <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>行次</v></c><c r="C1" t="str"><v>各年度支出</v></c></row>
                   <row r="2"><c r="C2"><v>2023</v></c><c r="D2"><v>2024</v></c><c r="E2"><v>2025</v></c></row>
                   <row r="3"><c r="C3"><v>1000</v></c><c r="D3"><v>2000</v></c><c r="E3"><v>3000</v></c></row>
                 </sheetData><mergeCells count="1"><mergeCell ref="C1:E1"/></mergeCells>
@@ -128,16 +128,79 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         var amount = Assert.Single(styles.Descendants(Ns + "numFmt"));
         Assert.Equal("#,##0.00;-#,##0.00", Attr(amount, "formatCode"));
         var amountStyle = (Attr(amount, "numFmtId"), "right");
-        Assert.Equal("2024", Cell(narrow, "D2").Element(Ns + "v")!.Value);
-        Assert.Equal("2025", Cell(narrow, "E2").Element(Ns + "v")!.Value);
-        Assert.All(new[] { "D2", "E2", "A3", "A4", "A5", "C3", "C4", "C5" },
+        Assert.Equal("2024", Cell(narrow, "D1").Element(Ns + "v")!.Value);
+        Assert.Equal("2025", Cell(narrow, "E1").Element(Ns + "v")!.Value);
+        Assert.All(new[] { "D1", "E1", "A3", "A4", "A5", "C3", "C4", "C5" },
             address => Assert.Null(Attr(Cell(narrow, address), "s")));
         Assert.All(new[] { "D3", "E3", "D4", "D5" }, address => Assert.Equal(amountStyle, CellFormat(narrow, styles, address)));
         Assert.All(new[] { "C2", "D2", "E2" }, address => Assert.Null(Attr(Cell(wide, address), "s")));
         Assert.All(new[] { "C3", "D3", "E3" }, address => Assert.Equal(amountStyle, CellFormat(wide, styles, address)));
         var names = Read(finished, Workbook).Descendants(Ns + "definedName");
-        Assert.Equal("'窄表'!$1:$2", FindName(names, "0", "_xlnm.Print_Titles").Value);
+        Assert.Equal("'窄表'!$1:$1", FindName(names, "0", "_xlnm.Print_Titles").Value);
         Assert.Equal("'宽表'!$1:$2", FindName(names, "1", "_xlnm.Print_Titles").Value);
+    }
+
+    [Fact]
+    public void 无表头的小整数和年份数据按金额排版且不生成重复打印行()
+    {
+        var source = MakeWorkbook();
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            Write(archive, NarrowSheet, Document("worksheet", """
+                <sheetData><row r="1">
+                  <c r="A1" t="str"><v>财务部</v></c><c r="B1" t="str"><v>张三</v></c>
+                  <c r="C1"><v>12</v></c><c r="D1"><v>2024</v></c>
+                </row></sheetData>
+                """));
+        }
+
+        var output = Path.Combine(directory, "无表头.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode, BorderMode);
+
+        using var finished = ZipFile.OpenRead(output);
+        var names = Read(finished, Workbook).Descendants(Ns + "definedName");
+        Assert.DoesNotContain(names, name => Attr(name, "localSheetId") == "0" && Attr(name, "name") == "_xlnm.Print_Titles");
+        var sheet = Read(finished, NarrowSheet);
+        var styles = Read(finished, Styles);
+        var amount = Assert.Single(styles.Descendants(Ns + "numFmt"));
+        Assert.Equal("#,##0.00;-#,##0.00", Attr(amount, "formatCode"));
+        Assert.All(new[] { "C1", "D1" }, address => Assert.Equal((Attr(amount, "numFmtId"), "right"), CellFormat(sheet, styles, address)));
+    }
+
+    [Theory]
+    [InlineData("审核金额", true, 12, 8, 30, 1)]
+    [InlineData("审核金额", false, 12, 8, 30, 1)]
+    [InlineData("分栏", false, 1, 2, 3, 2)]
+    public void 合并标题下只有连续栏次号行保留原格式并重复打印(
+        string group, bool hasItemName, int first, int second, int third, int headerEnd)
+    {
+        var source = MakeWorkbook();
+        var itemCell = hasItemName ? """<c r="A2" t="str"><v>材料</v></c>""" : "";
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            Write(archive, NarrowSheet, Document("worksheet", $"""
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>{group}</v></c></row>
+                  <row r="2">{itemCell}<c r="B2"><v>{first}</v></c><c r="C2"><v>{second}</v></c><c r="D2"><v>{third}</v></c></row>
+                  <row r="3"><c r="B3"><v>1000</v></c><c r="C3"><v>2000</v></c><c r="D3"><v>3000</v></c></row>
+                </sheetData><mergeCells count="1"><mergeCell ref="B1:D1"/></mergeCells>
+                """));
+        }
+
+        var output = Path.Combine(directory, "合并标题.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode, BorderMode);
+
+        using var finished = ZipFile.OpenRead(output);
+        var names = Read(finished, Workbook).Descendants(Ns + "definedName");
+        Assert.Equal($"'窄表'!$1:${headerEnd}", FindName(names, "0", "_xlnm.Print_Titles").Value);
+        var sheet = Read(finished, NarrowSheet);
+        var styles = Read(finished, Styles);
+        var amount = Assert.Single(styles.Descendants(Ns + "numFmt"));
+        Assert.Equal("#,##0.00;-#,##0.00", Attr(amount, "formatCode"));
+        var amountStyle = (Attr(amount, "numFmtId"), "right");
+        (string? Format, string? Alignment) secondRowStyle = headerEnd == 2 ? ("0", null) : amountStyle;
+        Assert.All(new[] { "B2", "C2", "D2" }, address => Assert.Equal(secondRowStyle, CellFormat(sheet, styles, address)));
+        Assert.All(new[] { "B3", "C3", "D3" }, address => Assert.Equal(amountStyle, CellFormat(sheet, styles, address)));
     }
 
     [Fact]

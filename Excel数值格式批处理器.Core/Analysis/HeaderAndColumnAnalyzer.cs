@@ -191,7 +191,7 @@ public sealed class HeaderAndColumnAnalyzer
             cancellationToken.ThrowIfCancellationRequested();
             if (!rows.TryGetValue(row, out var cells) || IsTitleRow(cells, row)
                 || cells.Count(cell => cell.Text is not null) < 2
-                || !cells.All(cell => cell.Text is not null || IsHeaderLikeNumber(cell)))
+                || !cells.All(cell => cell.Text is not null || IsHeaderYear(cell)))
             {
                 continue;
             }
@@ -213,21 +213,17 @@ public sealed class HeaderAndColumnAnalyzer
             cancellationToken.ThrowIfCancellationRequested();
             if (rows.TryGetValue(row, out var children))
             {
-                if (!children.All(cell => cell.Text is not null || IsHeaderLikeNumber(cell)))
+                if (children.All(cell => cell.Text is not null || IsHeaderYear(cell)))
                 {
-                    break;
-                }
-
-                if (children.All(cell => cell.Text is null))
-                {
-                    var underMergedHeader = children.All(child => IsUnderMergedHeader(parents, child));
-                    if (!underMergedHeader && (children.Any(cell => cell.Number is not (>= 1900 and <= 2100))
-                        || !IsHeaderContinuation(parents, children)))
+                    var followsMerge = children.Any(cell => cell.Text is not null)
+                        ? row <= mergedThrough
+                        : children.All(child => IsUnderMergedHeader(parents, child));
+                    if (!followsMerge && !IsHeaderContinuation(parents, children))
                     {
                         break;
                     }
                 }
-                else if (row > mergedThrough && !IsHeaderContinuation(parents, children))
+                else if (!IsSequentialColumnNumbers(children) || !children.All(child => IsUnderMergedHeader(parents, child)))
                 {
                     break;
                 }
@@ -257,9 +253,30 @@ public sealed class HeaderAndColumnAnalyzer
         return cells.Any(cell => cell.LastColumn > cell.Column && (cell.LastColumn - cell.Column + 1) * 5 >= width * 4);
     }
 
-    private static bool IsHeaderLikeNumber(SheetCell cell) =>
+    private static bool IsHeaderYear(SheetCell cell) =>
         !cell.HasFormula && cell.Number is { } number && number == Math.Truncate(number)
-        && number is >= 1900 and <= 2100 or >= 1 and <= 99;
+        && number is >= 1900 and <= 2100;
+
+    private static bool IsSequentialColumnNumbers(List<SheetCell> cells)
+    {
+        if (cells.Count is < 2 or > 99)
+        {
+            return false;
+        }
+
+        var expected = 1;
+        foreach (var cell in cells.OrderBy(cell => cell.Column))
+        {
+            if (cell.Text is not null || cell.HasFormula || cell.Number != expected)
+            {
+                return false;
+            }
+
+            expected++;
+        }
+
+        return true;
+    }
 
     private static bool IsHeaderContinuation(List<SheetCell> parents, List<SheetCell> children)
     {
