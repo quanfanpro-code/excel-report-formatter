@@ -36,7 +36,7 @@ public sealed class WorkbookIntegrityValidator
 
             ValidateWorkbookStructure(outputBook);
             var (styleCount, dxfCount) = ValidateStyles(outputStyles!, cancellationToken);
-            ValidateTableDxfReferences(output, dxfCount);
+            ValidateTableParts(output, dxfCount);
             var precisionAsDisplayed = OpenXmlPackageHelper.IsPrecisionAsDisplayed(outputBook)
                 || OpenXmlPackageHelper.IsPrecisionAsDisplayed(sourceBook);
             var containsFormatDependentFormula = OpenXmlPackageHelper.ContainsFormatDependentDefinedName(sourceBook)
@@ -222,6 +222,15 @@ public sealed class WorkbookIntegrityValidator
 
     private static void ValidateWorksheetStructure(string sheetName, XElement sheet)
     {
+        foreach (var cols in sheet.Elements(Ns + "cols"))
+        {
+            if (!cols.Elements(Ns + "col").Any())
+            {
+                throw new InvalidOperationException(
+                    $"工作表“{sheetName}”的列宽容器不含任何列定义，不符合 OpenXML 规范。");
+            }
+        }
+
         var seenSingletons = new HashSet<XName>();
         var lastOrderIndex = -1;
         foreach (var child in sheet.Elements())
@@ -372,23 +381,91 @@ public sealed class WorkbookIntegrityValidator
         }
     }
 
-    private static void ValidateTableDxfReferences(ZipArchive archive, int dxfCount)
+    private static void ValidateTableParts(ZipArchive archive, int dxfCount)
     {
-        foreach (var entry in archive.Entries
-                     .Where(e => e.FullName.StartsWith("xl/tables/", StringComparison.OrdinalIgnoreCase)
-                         && e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)))
+        foreach (var entryPath in CollectTableEntryPaths(archive))
         {
-            foreach (var element in OpenXmlPackageHelper.LoadXmlEntry(archive, entry.FullName).Descendants()
-                         .Where(node => node.Attribute("dxfId") is not null))
+            var doc = OpenXmlPackageHelper.LoadXmlEntry(archive, entryPath);
+            foreach (var element in doc.Descendants().Where(node => node.Attribute("dxfId") is not null))
             {
                 var dxfId = (int)element.Attribute("dxfId")!;
                 if (dxfId < 0 || dxfId >= dxfCount)
                 {
                     throw new InvalidOperationException(
-                        $"表格部件 {entry.FullName} 的差异样式 dxfId={dxfId} 超出成品 {dxfCount} 项范围。");
+                        $"表格部件 {entryPath} 的差异样式 dxfId={dxfId} 超出成品 {dxfCount} 项范围。");
+                }
+            }
+
+            foreach (var tableStyle in doc.Descendants(Ns + "tableStyleInfo"))
+            {
+                var name = (string?)tableStyle.Attribute("name");
+                if (name is not null && (string.IsNullOrWhiteSpace(name) || name.Length > 255))
+                {
+                    throw new InvalidOperationException(
+                        $"表格部件 {entryPath} 的 tableStyleInfo 名称不能为空白且长度不能超过 255。");
+                }
+
+                foreach (var attributeName in new[]
+                         {
+                             "showFirstColumn", "showLastColumn", "showRowStripes", "showColumnStripes"
+                         })
+                {
+                    if (tableStyle.Attribute(attributeName) is { } value
+                        && value.Value is not ("0" or "1" or "true" or "false"))
+                    {
+                        throw new InvalidOperationException(
+                            $"表格部件 {entryPath} 的 tableStyleInfo {attributeName} 属性值“{value.Value}”不是合法的 OOXML 布尔值。");
+                    }
                 }
             }
         }
+    }
+
+    private static IEnumerable<string> CollectTableEntryPaths(ZipArchive archive)
+    {
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var sheet in OpenXmlPackageHelper.ReadWorksheetParts(archive))
+        {
+            var relsPath = OpenXmlPackageHelper.GetPartRelsPath(sheet.EntryPath);
+            if (archive.GetEntry(relsPath) is null)
+            {
+                continue;
+            }
+
+            var relationships = OpenXmlPackageHelper.LoadXmlEntry(archive, relsPath).Root
+                ?.Elements(OpenXmlPackageHelper.PackageRelNs + "Relationship") ?? [];
+            foreach (var relationship in relationships)
+            {
+                var type = (string?)relationship.Attribute("Type");
+                if (type is null || !type.EndsWith("/table", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var target = OpenXmlPackageHelper.ResolvePartPath(sheet.EntryPath,
+                        (string?)relationship.Attribute("Target") ?? "", (string?)relationship.Attribute("TargetMode"));
+                    if (archive.GetEntry(target) is not null)
+                    {
+                        paths.Add(target);
+                    }
+                }
+                catch (InvalidDataException)
+                {
+                    // 无效的外部或越界表格关系不参与校验，避免误读包外资源。
+                }
+            }
+        }
+
+        foreach (var entry in archive.Entries.Where(e =>
+                     e.FullName.StartsWith("xl/tables/", StringComparison.OrdinalIgnoreCase)
+                     && e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)))
+        {
+            paths.Add(entry.FullName);
+        }
+
+        return paths;
     }
 
     private static IEnumerable<(int StyleIndex, string? FormatId, string? Code)> ReadDifferentialNumberFormats(XElement? styles) =>

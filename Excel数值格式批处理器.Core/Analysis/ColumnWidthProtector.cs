@@ -33,20 +33,18 @@ public sealed class ColumnWidthProtector
                 widened += SplitAndWiden(col, requiredWidths, defaultWidth);
             }
         }
-        else
-        {
-            cols = new XElement(Ns + "cols");
-            OpenXmlPackageHelper.InsertWorksheetElementInOrder(sheet, cols);
-        }
 
         var covered = new bool[requiredWidths.Keys.Max() + 1];
-        foreach (var col in cols.Elements(Ns + "col"))
+        if (cols is not null)
         {
-            var min = (int)col.Attribute("min")!;
-            var max = (int)col.Attribute("max")!;
-            for (var column = Math.Max(min, 1); column <= Math.Min(max, covered.Length - 1); column++)
+            foreach (var col in cols.Elements(Ns + "col"))
             {
-                covered[column] = true;
+                var min = (int)col.Attribute("min")!;
+                var max = (int)col.Attribute("max")!;
+                for (var column = Math.Max(min, 1); column <= Math.Min(max, covered.Length - 1); column++)
+                {
+                    covered[column] = true;
+                }
             }
         }
 
@@ -55,6 +53,12 @@ public sealed class ColumnWidthProtector
             if (column <= 0 || column >= covered.Length || covered[column] || required <= defaultWidth)
             {
                 continue;
+            }
+
+            if (cols is null)
+            {
+                cols = new XElement(Ns + "cols");
+                OpenXmlPackageHelper.InsertWorksheetElementInOrder(sheet, cols);
             }
 
             var target = Math.Min(MaxColumnWidth, Math.Max(defaultWidth, required));

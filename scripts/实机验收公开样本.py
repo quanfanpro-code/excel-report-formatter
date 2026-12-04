@@ -211,6 +211,12 @@ def build_edge_sample(path: Path) -> None:
     ws5.oddHeader.center.text = '&"Calibri"&KFF0000报告ABC123'
     ws5.oddFooter.center.text = '&"Calibri"&K0000FF复核ABC123'
 
+    # 表 6：无显式列宽且默认列宽充足，排版后不得留下空列宽容器
+    ws6 = wb.create_sheet("默认宽度充足")
+    ws6["A1"], ws6["B1"] = "项目", "金额"
+    ws6["A2"], ws6["B2"] = "甲", 123456.78
+    ws6.sheet_format.defaultColWidth = 24
+
     wb.save(path)
 
 
@@ -505,6 +511,11 @@ def verify_edge_sample(path: Path) -> None:
     comma = wb["预算,结余"]
     assert comma["B2"].number_format == "#,##0.00;-#,##0.00"
 
+    default_width = wb["默认宽度充足"]
+    assert default_width["B2"].number_format == "#,##0.00;-#,##0.00", (
+        f"默认宽度充足表金额未格式化: {default_width['B2'].number_format}"
+    )
+
     with zipfile.ZipFile(path, "r") as z:
         styles = ET.fromstring(z.read("xl/styles.xml"))
         dxf_codes = [
@@ -531,6 +542,14 @@ def verify_edge_sample(path: Path) -> None:
         assert names.get(("_xlnm.Print_Titles", "3")) == "'预算,结余'!$1:$1", (
             f"Print_Titles 未生成: {names.get(('_xlnm.Print_Titles', '3'))}"
         )
+
+        sheet6 = ET.fromstring(z.read("xl/worksheets/sheet6.xml"))
+        sheet_format6 = sheet6.find(f"{{{NS_S}}}sheetFormatPr")
+        assert sheet_format6 is not None and float(sheet_format6.attrib.get("defaultColWidth", "0")) == 24.0, (
+            f"默认列宽未保留: {sheet_format6.attrib if sheet_format6 is not None else None}"
+        )
+        cols6 = sheet6.find(f"{{{NS_S}}}cols")
+        assert cols6 is None or len(cols6) > 0, "默认列宽充足时生成了空列宽容器"
 
         header_footer = ET.fromstring(z.read("xl/worksheets/sheet5.xml")).find(f"{{{NS_S}}}headerFooter")
         header = header_footer.find(f"{{{NS_S}}}oddHeader").text or ""
@@ -772,6 +791,8 @@ def verify_edge_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
                 f"条件格式百分比显示异常: {wb.Worksheets('完成率').Range('B2').Text!r}"
             )
             assert int(wb.Worksheets("预算,结余").PageSetup.Orientation) == 1, "含逗号表名的窄表未保持竖向 A4"
+            default_width_text = wb.Worksheets("默认宽度充足").Range("B2").Text.strip()
+            assert default_width_text == "123,456.78", f"默认宽度充足表显示异常: {default_width_text!r}"
             if pdf_path.exists():
                 pdf_path.unlink()
             wb.ExportAsFixedFormat(0, str(pdf_path))

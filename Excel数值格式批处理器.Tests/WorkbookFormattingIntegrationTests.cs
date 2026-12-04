@@ -1459,6 +1459,78 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
     }
 
     [Fact]
+    public void 默认列宽充足时不留下空列宽容器且门禁通过()
+    {
+        var source = MakeWorkbook(fileName: "wide_default_src.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            Write(archive, NarrowSheet, Document("worksheet", """
+                <sheetFormatPr defaultColWidth="24" defaultRowHeight="15"/>
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>金额</v></c></row>
+                  <row r="2"><c r="A2" t="str"><v>甲</v></c><c r="B2"><v>123456.78</v></c></row>
+                </sheetData>
+                """));
+        }
+
+        var output = Path.Combine(directory, "wide_default_out.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
+        new WorkbookIntegrityValidator().Validate(source, output);
+
+        using var zip = ZipFile.OpenRead(output);
+        var cols = Read(zip, NarrowSheet).Root!.Element(Ns + "cols");
+        Assert.True(cols is null || cols.Elements(Ns + "col").Any(), "默认列宽充足时不应留下空列宽容器");
+    }
+
+    [Fact]
+    public void 门禁拒绝不含列定义的空列宽容器()
+    {
+        var source = MakeWorkbook(fileName: "empty_cols_src.xlsx");
+        var candidate = Path.Combine(directory, "empty_cols.xlsx");
+        File.Copy(source, candidate);
+        using (var archive = ZipFile.Open(candidate, ZipArchiveMode.Update))
+        {
+            var sheet = Read(archive, NarrowSheet);
+            sheet.Root!.Element(Ns + "cols")!.RemoveNodes();
+            Write(archive, NarrowSheet, sheet);
+        }
+
+        var ex = Assert.Throws<InvalidOperationException>(() => new WorkbookIntegrityValidator().Validate(source, candidate));
+        Assert.Contains("列宽容器", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("""<tableStyleInfo name="" showRowStripes="0"/>""", "名称")]
+    [InlineData("""<tableStyleInfo showRowStripes="banana"/>""", "布尔值")]
+    [InlineData("""<tableStyleInfo showFirstColumn="0" showLastColumn="0" showRowStripes="0" showColumnStripes="0"/>""", null)]
+    public void 门禁校验表格样式名称与显示开关(string tableStyle, string? expectedError)
+    {
+        var source = MakeWorkbook(fileName: "table_style_src.xlsx");
+        var candidate = Path.Combine(directory, "table_style.xlsx");
+        File.Copy(source, candidate);
+        using (var archive = ZipFile.Open(candidate, ZipArchiveMode.Update))
+        {
+            Write(archive, "xl/customTables/t1.xml", Document("table", tableStyle));
+            Write(archive, "xl/worksheets/_rels/sheet1.xml.rels", new XDocument(
+                new XElement(PackageRel + "Relationships",
+                    new XElement(PackageRel + "Relationship",
+                        new XAttribute("Id", "rId1"),
+                        new XAttribute("Type", $"{Rel}/table"),
+                        new XAttribute("Target", "../customTables/t1.xml")))));
+        }
+
+        Action validate = () => new WorkbookIntegrityValidator().Validate(source, candidate);
+        if (expectedError is null)
+        {
+            validate();
+            return;
+        }
+
+        var ex = Assert.Throws<InvalidOperationException>(validate);
+        Assert.Contains(expectedError, ex.Message);
+    }
+
+    [Fact]
     public void 省略单元格地址属性的合法工作表能正常排版并通过门禁()
     {
         var source = MakeWorkbook(fileName: "missing_cell_ref.xlsx");
