@@ -119,3 +119,21 @@
   - `OFFICECLI_VALIDATE (exit=0): Validation passed: no errors found.`
   - `EXCEL_COM_CHECK=PASS (visible_sheets=3)`
   - `PDF_FONT_A4_CHECK=PASS pages=3 cjk_fonts=['SimSun'] latin_fonts=['TimesNewRomanPS-BoldMT', 'TimesNewRomanPSMT']`
+
+---
+
+## 七、四轮深度对抗复核 11 项全量闭环与发行版发布（v2.1.0，2026-12-04）
+
+针对独立盲审 Codex 复现出的 4 项阻塞项与 7 项重要项，已全部逐条修复并补齐自动化回归测试：
+
+1. **目录联结/符号链接源表覆盖保护**（`FileBatchPlanner.cs`、`ExcelWorkbookFormatter.cs`）：实现逐段解析 Windows 目录联结与符号链接的 `ResolveCanonicalPath`，并在 `RunBatch` 启动前对全部规范化路径查重、全程只读锁定全部源工作簿，杜绝跨文件覆盖。
+2. **`mc:AlternateContent` 兼容分支与结构门禁**（`PrintLayoutRewriter.cs`、`WorkbookIntegrityValidator.cs`）：更新兼容分支内的视图与打印节点不再插入重复根节点；门禁新增单例节点唯一性与 OpenXML 子节点顺序校验。
+3. **超大样式表压缩与 65,490 硬上限门禁**（`NumberFormatRewriter.cs`、`WorkbookIntegrityValidator.cs`）：格式化后执行全工作簿样式引用回收与等价去重压缩（`CompactCellFormats`），门禁强制校验 `cellXfs <= 65490`。
+4. **文字型百分号保护**（`ExcelFormattingRules.cs`、`NumberFormatRewriter.cs`）：通过正则跳过引号与转义百分号，区分真正乘以 100 的百分比与 `0.00"%"` 等文字百分号，后者保持原显示口径并右对齐，经本机 Excel 实测 `12.35` 仍精确显示为 `12.35%`。
+5. **表头年份边界、色阶/带状表格/隐藏表富文本、默认列宽/已有打印区域、多页页脚、Strict/无样式表兼容**：全部修复并纳入单元测试与集成测试。
+6. **公开脚本逐字符字体校验与文档/发行版补全**：升级 `scripts/实机验收公开样本.py` 为逐字符字体校验并内置反例自检；对齐需求与说明中的输出目录规则；补齐 `README.md` 下载安装步骤并发布 GitHub Release `v2.1.0` 即用压缩包。
+
+### 最新实测结果（2026-12-04 实时执行）
+- `dotnet test`：**256 项通过，0 失败，0 跳过**；
+- `dotnet build -c Release`：**0 警告，0 错误**；
+- `python scripts/实机验收公开样本.py`：耗时 113 ms，`CELL_AND_XML_CHECKS=PASS`、`OFFICECLI_VALIDATE (exit=0)`、`EXCEL_COM_CHECK=PASS (visible_sheets=3, I4="12.35%")`、`PDF_FONT_A4_CHECK=PASS (pages=3, cjk_fonts=['SimSun'], latin_fonts=['TimesNewRomanPS-BoldMT', 'TimesNewRomanPSMT'])`。

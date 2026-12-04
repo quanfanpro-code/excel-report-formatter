@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Xml.Linq;
 
 namespace Excel数值格式批处理器.Core.OpenXml;
@@ -92,6 +93,54 @@ public sealed class StylesheetRewriter
 
         var runsUpdated = RewriteRichText(sharedStringsDoc?.Root?.Elements(Ns + "si") ?? [], cancellationToken);
         return new StylesheetRewriteStats(fontsUpdated, fillsCleared, bordersUpdated, runsUpdated);
+    }
+
+    internal static void StripVisualColorRules(XElement worksheetRoot, CancellationToken cancellationToken)
+    {
+        foreach (var cf in worksheetRoot.Elements(Ns + "conditionalFormatting").ToList())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var rule in cf.Elements(Ns + "cfRule").ToList())
+            {
+                var type = (string?)rule.Attribute("type");
+                if (type is "colorScale" or "dataBar" or "iconSet")
+                {
+                    rule.Remove();
+                }
+            }
+
+            if (!cf.Elements(Ns + "cfRule").Any())
+            {
+                cf.Remove();
+            }
+        }
+    }
+
+    internal static void ClearTableBanding(ZipArchive archive, CancellationToken cancellationToken)
+    {
+        var tableEntries = archive.Entries
+            .Where(e => e.FullName.StartsWith("xl/tables/", StringComparison.OrdinalIgnoreCase)
+                && e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+            .Select(e => e.FullName)
+            .ToArray();
+
+        foreach (var entryPath in tableEntries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var doc = OpenXmlPackageHelper.LoadXmlEntry(archive, entryPath);
+            var tableStyle = doc.Root?.Element(Ns + "tableStyleInfo");
+            if (tableStyle is null)
+            {
+                continue;
+            }
+
+            tableStyle.Attribute("name")?.Remove();
+            tableStyle.SetAttributeValue("showFirstColumn", 0);
+            tableStyle.SetAttributeValue("showLastColumn", 0);
+            tableStyle.SetAttributeValue("showRowStripes", 0);
+            tableStyle.SetAttributeValue("showColumnStripes", 0);
+            OpenXmlPackageHelper.SaveXmlEntry(archive, entryPath, doc);
+        }
     }
 
     internal static int RewriteRichText(IEnumerable<XElement> strings, CancellationToken cancellationToken)

@@ -141,9 +141,10 @@ public sealed class HeaderAndColumnAnalyzerTests
     [InlineData("各年度支出", "B1:D1", 2023, 2024, 2025, 2)]
     [InlineData("分栏", "B1:D1", 1, 2, 3, 2)]
     [InlineData("审核金额", "B1:D1", 12, 8, 30, 1)]
+    [InlineData("审核金额", "B1:D1", 2024, 2000, 1988, 1)]
     [InlineData("审核金额", "B1:D1", 2, 3, 4, 1)]
     [InlineData("审核金额", "B1:D1", 2, 1, 3, 1)]
-    [InlineData("分年度投资", null, 1900, 2024, 2100, 2)]
+    [InlineData("分年度投资", null, 2023, 2024, 2025, 2)]
     [InlineData("分栏", null, 1, 2, 3, 1)]
     public void 数字子表头按合并关系年份范围和栏次顺序判断(string group, string? merge, int first, int second, int third, int end)
     {
@@ -161,6 +162,24 @@ public sealed class HeaderAndColumnAnalyzerTests
         {
             Assert.Equal(merge is null ? $"{second}" : $"{group} {second}", analysis.ColumnHeaders[3]);
         }
+    }
+
+    [Fact]
+    public void 一文字配连续年份表头应准确识别且合并审核金额下年份区间金额明细不被误吞()
+    {
+        var yearHeaderSheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1"><v>2024</v></c><c r="C1"><v>2025</v></c></row>
+            <row r="2"><c r="A2" t="str"><v>办公费</v></c><c r="B2"><v>1000</v></c><c r="C2"><v>2000</v></c></row>
+            """);
+        var yearResult = new HeaderAndColumnAnalyzer().Analyze(yearHeaderSheet, []);
+        Assert.Equal((1, 1), (yearResult.HeaderStartRow, yearResult.HeaderEndRow));
+
+        var amountDetailSheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>审核金额</v></c></row>
+            <row r="2"><c r="A2" t="str"><v>材料</v></c><c r="B2"><v>2024</v></c><c r="C2"><v>2000</v></c><c r="D2"><v>1988</v></c></row>
+            """, ["B1:D1"]);
+        var detailResult = new HeaderAndColumnAnalyzer().Analyze(amountDetailSheet, []);
+        Assert.Equal((1, 1), (detailResult.HeaderStartRow, detailResult.HeaderEndRow));
     }
 
     [Theory]

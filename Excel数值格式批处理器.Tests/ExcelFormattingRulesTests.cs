@@ -83,6 +83,19 @@ public class ExcelFormattingRulesTests
         Assert.Equal("&C&\"Times New Roman,常规\"&9第 &P 页，共 &N 页", ExcelFormattingRules.DefaultFooterText);
     }
 
+    [Theory]
+    [InlineData("0.00%", true, false)]
+    [InlineData("0%", true, false)]
+    [InlineData("0.00\"%\"", false, true)]
+    [InlineData("0.00\\%", false, true)]
+    [InlineData("#,##0.00\"%\"", false, true)]
+    [InlineData("#,##0.00", false, false)]
+    public void 百分比格式_应区分乘100百分号与文字百分号(string format, bool isScalingPercent, bool hasLiteralPercent)
+    {
+        Assert.Equal(isScalingPercent, ExcelFormattingRules.IsPercentageNumberFormat(format));
+        Assert.Equal(hasLiteralPercent, ExcelFormattingRules.HasLiteralPercentSign(format));
+    }
+
     [Fact]
     public void 页边距_应按厘米设置并能换算为英寸()
     {

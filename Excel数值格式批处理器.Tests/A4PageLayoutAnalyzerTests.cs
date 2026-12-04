@@ -90,6 +90,23 @@ public sealed class A4PageLayoutAnalyzerTests
             new CancellationToken(canceled: true)));
     }
 
+    [Fact]
+    public void 读取工作表默认列宽与已有打印区域决定A4方向()
+    {
+        var wideDefault = Analyze(
+            """<sheetFormatPr defaultColWidth="55" defaultRowHeight="15"/><sheetData><row r="1"><c r="A1" t="str"><v>短</v></c><c r="B1" t="str"><v>短</v></c><c r="C1" t="str"><v>短</v></c></row></sheetData>""",
+            new SheetBounds(1, 1, 1, 3, false));
+        Assert.Equal(PageOrientation.Landscape, wideDefault.Orientation);
+
+        var narrowPrintArea = new A4PageLayoutAnalyzer().Analyze(
+            "明细",
+            Worksheet("""<sheetData><row r="1"><c r="A1" t="str"><v>项</v></c><c r="B1"><v>100</v></c></row><row r="2"><c r="Z2" t="str"><v>表外内部备注</v></c></row></sheetData>"""),
+            [],
+            new ColumnAnalysisResult(new SheetBounds(1, 2, 1, 26, false), 1, 1, new HashSet<int>(), new Dictionary<int, string>()),
+            existingPrintAreaBounds: new SheetBounds(1, 2, 1, 2, false));
+        Assert.Equal(PageOrientation.Portrait, narrowPrintArea.Orientation);
+    }
+
     private static A4PagePlan Analyze(string content, SheetBounds bounds, string sheetName = "明细", int headerEnd = 0,
         IReadOnlyList<string>? sharedStrings = null) =>
         new A4PageLayoutAnalyzer().Analyze(sheetName, Worksheet(content), sharedStrings ?? [],

@@ -65,7 +65,7 @@ def build_public_sample(path: Path) -> None:
         c.border = box
 
     rows1 = [
-        [1, "办公支出", 10, 123456.78, 234567.89, 3580.5, 1001, 1],
+        [1, "报告ABC123办公支出", 10, 123456.78, 234567.89, 3580.5, 1001, 1],
         [2, "差旅支出", 20, 0, 8888.1, 1200, 1002, 2],
         [3, "合计", 30, "=SUM(D4:D5)", "=SUM(E4:E5)", "=SUM(F4:F5)", 1003, 5],
     ]
@@ -76,6 +76,14 @@ def build_public_sample(path: Path) -> None:
             c.font = Font(name="微软雅黑", color="FF0000" if c_idx == 4 else "000000")
             if r_idx % 2 == 1:
                 c.fill = zebra_fill
+    # 增加一个文字型百分号单元格（存储 12.35，格式 0.00"%"，排版后不得被放大 100 倍成 1235.00%）
+    ws1["I3"] = "利润率"
+    ws1["I3"].fill = blue_fill
+    ws1["I3"].font = Font(name="微软雅黑", bold=True, color="FFFFFF")
+    ws1["I4"] = 12.35
+    ws1["I4"].number_format = '0.00"%"'
+    for col_letter, w in [("B", 22), ("D", 16), ("E", 16), ("F", 14), ("I", 14)]:
+        ws1.column_dimensions[col_letter].width = w
 
     # 表 2：各年度支出明细（多级合并表头 + 宽表横向 + 已有首页页脚）
     ws2 = wb.create_sheet("各年度支出明细")
@@ -191,6 +199,8 @@ def verify_xml_and_cells(path: Path) -> None:
         assert cell.number_format == "#,##0.00;-#,##0.00", f"金额/电话费 {coord} 未按金额排版: {cell.number_format}"
         assert cell.alignment.horizontal == "right"
         assert cell.alignment.vertical == "center" and cell.alignment.wrap_text is True and cell.alignment.indent == 2.0
+    assert s1["I4"].number_format == '0.00"%"', f"文字型百分号被误改: {s1['I4'].number_format}"
+    assert s1["I4"].alignment.horizontal == "right"
 
     # 表 2 断言
     s2 = wb["各年度支出明细"]
@@ -222,7 +232,8 @@ def verify_xml_and_cells(path: Path) -> None:
 
         s2_hf = ET.fromstring(z.read("xl/worksheets/sheet2.xml")).find(f"{{{NS_S}}}headerFooter")
         assert s2_hf.attrib.get("differentFirst") == "1"
-        assert (s2_hf.find(f"{{{NS_S}}}oddFooter") is None or not (s2_hf.find(f"{{{NS_S}}}oddFooter").text or "").strip())
+        assert "自定义首页页脚" in (s2_hf.find(f"{{{NS_S}}}firstFooter").text or "")
+        assert "第 &P 页" in (s2_hf.find(f"{{{NS_S}}}oddFooter").text or "")
 
         s4_sv = ET.fromstring(z.read("xl/worksheets/sheet4.xml")).find(f"{{{NS_S}}}sheetViews/{{{NS_S}}}sheetView").attrib
         assert s4_sv.get("showZeros") == "0"
@@ -240,7 +251,28 @@ def verify_officecli(path: Path) -> None:
     assert proc.returncode == 0, "officecli validate 未通过"
 
 
+def collect_char_fonts(spans: list[tuple[str, str]]) -> tuple[set[str], set[str]]:
+    """逐字符归类字体，避免中英混排在同一 span 时漏检拉丁字符使用宋体。"""
+    cjk_fonts: set[str] = set()
+    latin_fonts: set[str] = set()
+    for text, font_name in spans:
+        for ch in text:
+            if "\u4e00" <= ch <= "\u9fff":
+                cjk_fonts.add(font_name)
+            elif ch.isdigit() or (ch.isascii() and ch.isalpha()):
+                latin_fonts.add(font_name)
+    return cjk_fonts, latin_fonts
+
+
+def verify_font_checker_catches_mixed_simsun() -> None:
+    """自检反例：若混排“报告ABC123”整段渲染为 SimSun，必须被识别为拉丁字体违规。"""
+    cjk, latin = collect_char_fonts([("报告ABC123", "SimSun"), ("XYZ456", "TimesNewRomanPSMT")])
+    assert cjk == {"SimSun"}
+    assert "SimSun" in latin, "逐字符字体校验未能捕获混排 SimSun 拉丁字符反例"
+
+
 def verify_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
+    verify_font_checker_catches_mixed_simsun()
     try:
         import win32com.client  # type: ignore
     except ImportError:
@@ -262,6 +294,9 @@ def verify_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
                 assert not excel.ActiveWindow.DisplayZeros, f"{ws.Name} 未隐藏零值"
                 assert int(ws.PageSetup.PaperSize) == 9, f"{ws.Name} 纸张非 A4"
                 assert ws.PageSetup.FitToPagesWide == 1, f"{ws.Name} 未设一页宽"
+            assert wb.Worksheets("年度对比表").Range("I4").Text.strip() == "12.35%", (
+                f"文字百分号在 Excel 显示异常: {wb.Worksheets('年度对比表').Range('I4').Text!r}"
+            )
             if pdf_path.exists():
                 pdf_path.unlink()
             wb.ExportAsFixedFormat(0, str(pdf_path))
@@ -278,8 +313,7 @@ def verify_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
         return
 
     doc = pymupdf.open(str(pdf_path))
-    cjk_fonts: set[str] = set()
-    latin_fonts: set[str] = set()
+    all_spans: list[tuple[str, str]] = []
     for idx, page in enumerate(doc, 1):
         w, h = round(page.rect.width, 1), round(page.rect.height, 1)
         is_a4 = (abs(w - 595.3) <= 3.0 and abs(h - 841.9) <= 3.0) or (abs(w - 841.9) <= 3.0 and abs(h - 595.3) <= 3.0)
@@ -287,15 +321,11 @@ def verify_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
         for b in page.get_text("dict")["blocks"]:
             for line in b.get("lines", []):
                 for span in line.get("spans", []):
-                    t = span["text"].strip()
-                    if not t:
-                        continue
-                    if any("\u4e00" <= ch <= "\u9fff" for ch in t):
-                        cjk_fonts.add(span["font"])
-                    elif any(ch.isdigit() or (ch.isascii() and ch.isalpha()) for ch in t):
-                        latin_fonts.add(span["font"])
+                    if span["text"].strip():
+                        all_spans.append((span["text"], span["font"]))
     pages = len(doc)
     doc.close()
+    cjk_fonts, latin_fonts = collect_char_fonts(all_spans)
     print(f"PDF_FONT_A4_CHECK=PASS pages={pages} cjk_fonts={sorted(cjk_fonts)} latin_fonts={sorted(latin_fonts)}")
     assert cjk_fonts == {"SimSun"}, f"中文渲染字体非纯宋体: {cjk_fonts}"
     assert all("TimesNewRoman" in f for f in latin_fonts), f"数字/英文渲染字体非新罗马: {latin_fonts}"

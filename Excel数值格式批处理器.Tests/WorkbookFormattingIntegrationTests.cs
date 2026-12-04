@@ -79,7 +79,8 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         CheckPrintSettings(wide, "landscape");
         Assert.Empty(wide.Descendants(Ns + "colBreaks"));
         Assert.Equal("&C自定义页脚", wide.Descendants(Ns + "oddFooter").Single().Value);
-        Assert.Equal(["oddHeader", "oddFooter", "evenHeader"], wide.Descendants(Ns + "headerFooter").Single().Elements()
+        Assert.Equal(ExcelFormattingRules.DefaultFooterText, wide.Descendants(Ns + "evenFooter").Single().Value);
+        Assert.Equal(["oddHeader", "oddFooter", "evenHeader", "evenFooter"], wide.Descendants(Ns + "headerFooter").Single().Elements()
             .Select(element => element.Name.LocalName));
         var hidden = Read(finished, HiddenSheet);
         Assert.Equal("0", Attr(Assert.Single(hidden.Descendants(Ns + "sheetView")), "showZeros"));
@@ -223,8 +224,11 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         CheckPrintSettings(sheet, "landscape");
         Assert.Equal("0", Attr(sheet.Root.Element(Ns + "pageSetup")!, "fitToHeight"));
         Assert.Equal("0", Attr(sheet.Descendants(Ns + "sheetView").Single(), "workbookViewId"));
-        Assert.Equal(["oddHeader", "oddFooter", "evenHeader", "firstFooter"],
+        Assert.Equal(["oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstFooter"],
             sheet.Root.Element(Ns + "headerFooter")!.Elements().Select(node => node.Name.LocalName));
+        Assert.Equal(ExcelFormattingRules.DefaultFooterText, sheet.Descendants(Ns + "oddFooter").Single().Value);
+        Assert.Equal(ExcelFormattingRules.DefaultFooterText, sheet.Descendants(Ns + "evenFooter").Single().Value);
+        Assert.Equal("&L首页", sheet.Descendants(Ns + "firstFooter").Single().Value);
 
         var book = Document("workbook", "<sheets/><calcPr/>");
         rewriter.EnsureDefinedNames(book, 1, plan);
@@ -238,19 +242,257 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
     [Theory]
     [InlineData("differentFirst", "firstFooter", "")]
     [InlineData("differentOddEven", "evenFooter", null)]
-    public void 保留已启用的首页或偶数页页脚(string flag, string footer, string? oddFooter)
+    public void 保留已启用的首页或偶数页页脚并补齐其余启用页空页脚(string flag, string footer, string? oddFooter)
     {
         var sheet = Document("worksheet", $"""
             <sheetData/><headerFooter {flag}="1">
               {(oddFooter is null ? "" : $"<oddFooter>{oddFooter}</oddFooter>")}<{footer}>&amp;L原页脚</{footer}>
             </headerFooter>
             """);
-        var original = new XElement(sheet.Root!.Element(Ns + "headerFooter")!);
         var plan = new A4PagePlan(PageOrientation.Portrait, 1, 1, 80, 80, 1, null, null);
 
         new PrintLayoutRewriter().RewriteWorksheet(sheet, plan);
 
-        Assert.True(XNode.DeepEquals(original, sheet.Root.Element(Ns + "headerFooter")));
+        Assert.Equal("&L原页脚", sheet.Descendants(Ns + footer).Single().Value);
+        Assert.Equal(ExcelFormattingRules.DefaultFooterText, sheet.Descendants(Ns + "oddFooter").Single().Value);
+    }
+
+    [Fact]
+    public void 启用首页和奇偶页差异且页脚全空时_三类页脚全部补齐页码()
+    {
+        var sheet = Document("worksheet", """
+            <sheetData/><headerFooter differentFirst="1" differentOddEven="1"><firstHeader>&amp;C首页标题</firstHeader></headerFooter>
+            """);
+        var plan = new A4PagePlan(PageOrientation.Portrait, 1, 0, 80, 2000, 1, null, null);
+
+        new PrintLayoutRewriter().RewriteWorksheet(sheet, plan);
+
+        Assert.Equal(ExcelFormattingRules.DefaultFooterText, sheet.Descendants(Ns + "oddFooter").Single().Value);
+        Assert.Equal(ExcelFormattingRules.DefaultFooterText, sheet.Descendants(Ns + "evenFooter").Single().Value);
+        Assert.Equal(ExcelFormattingRules.DefaultFooterText, sheet.Descendants(Ns + "firstFooter").Single().Value);
+    }
+
+    [Fact]
+    public void 兼容分支内的视图节点不重复插入且门禁拦截重复单例节点()
+    {
+        var source = MakeWorkbook();
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            Write(archive, NarrowSheet, XDocument.Parse($"""
+                <worksheet xmlns="{Ns}" xmlns:mc="{OpenXmlPackageHelper.MarkupCompatibilityNs}" xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac">
+                  <mc:AlternateContent>
+                    <mc:Choice Requires="x14ac"><sheetViews><sheetView workbookViewId="0" showZeros="1"/></sheetViews></mc:Choice>
+                    <mc:Fallback><sheetViews><sheetView workbookViewId="0" showZeros="1"/></sheetViews></mc:Fallback>
+                  </mc:AlternateContent>
+                  <sheetData>
+                    <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>金额</v></c></row>
+                    <row r="2"><c r="A2" t="str"><v>办公</v></c><c r="B2"><v>100</v></c></row>
+                  </sheetData>
+                </worksheet>
+                """));
+        }
+
+        var output = Path.Combine(directory, "mc_ok.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, ProcessingMode.NumberFormat | ProcessingMode.BorderUniform, BorderUniformMode.ExistingBordersOnly);
+
+        using (var zip = ZipFile.OpenRead(output))
+        {
+            var sheet = Read(zip, NarrowSheet);
+            Assert.Empty(sheet.Root!.Elements(Ns + "sheetViews"));
+            Assert.All(sheet.Descendants(Ns + "sheetView"), v => Assert.Equal("0", Attr(v, "showZeros")));
+            Assert.All(sheet.Descendants(Ns + "sheetView"), v => Assert.Equal("pageBreakPreview", Attr(v, "view")));
+        }
+
+        var broken = Path.Combine(directory, "mc_dup.xlsx");
+        File.Copy(output, broken);
+        using (var archive = ZipFile.Open(broken, ZipArchiveMode.Update))
+        {
+            var sheet = Read(archive, NarrowSheet);
+            sheet.Root!.AddFirst(new XElement(Ns + "sheetViews", new XElement(Ns + "sheetView", new XAttribute("workbookViewId", 0))));
+            Write(archive, NarrowSheet, sheet);
+        }
+
+        var ex = Assert.Throws<InvalidOperationException>(() => new WorkbookIntegrityValidator().Validate(source, broken));
+        Assert.Contains("重复的结构节点", ex.Message);
+    }
+
+    [Fact]
+    public void 文字百分号不放大100倍_色阶带状表与隐藏表富文本均清色()
+    {
+        var source = MakeWorkbook();
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            var styles = Read(archive, Styles);
+            var numFmts = styles.Root!.Element(Ns + "numFmts") ?? new XElement(Ns + "numFmts");
+            if (numFmts.Parent is null) styles.Root.AddFirst(numFmts);
+            numFmts.Add(new XElement(Ns + "numFmt", new XAttribute("numFmtId", 170), new XAttribute("formatCode", "0.00\"%\"")));
+            numFmts.SetAttributeValue("count", numFmts.Elements().Count());
+            var xfs = styles.Root.Element(Ns + "cellXfs")!;
+            var litPctIndex = xfs.Elements().Count();
+            xfs.Add(new XElement(Ns + "xf", new XAttribute("numFmtId", 170), new XAttribute("fontId", 0), new XAttribute("fillId", 0), new XAttribute("borderId", 0), new XAttribute("applyNumberFormat", 1)));
+            xfs.SetAttributeValue("count", xfs.Elements().Count());
+            Write(archive, Styles, styles);
+
+            Write(archive, NarrowSheet, Document("worksheet", $"""
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>利润率</v></c></row>
+                  <row r="2"><c r="A2" t="str"><v>产品A</v></c><c r="B2" s="{litPctIndex}"><v>12.35</v></c></row>
+                </sheetData>
+                <conditionalFormatting sqref="B2"><cfRule type="colorScale" priority="1"><colorScale><cfvo type="min"/><cfvo type="max"/><color rgb="FFFF0000"/><color rgb="FF00FF00"/></colorScale></cfRule></conditionalFormatting>
+                """));
+
+            Write(archive, HiddenSheet, Document("worksheet", """
+                <sheetData>
+                  <row r="1"><c r="A1" t="inlineStr"><is><r><rPr><rFont val="Arial"/><color rgb="FFFF0000"/></rPr><t>隐藏红字</t></r></is></c></row>
+                </sheetData>
+                """));
+
+            Write(archive, "xl/tables/table1.xml", Document("table", """
+                <tableStyleInfo name="TableStyleMedium9" showFirstColumn="1" showLastColumn="1" showRowStripes="1" showColumnStripes="1"/>
+                """));
+        }
+
+        var output = Path.Combine(directory, "ratio_and_clean.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, ProcessingMode.NumberFormat | ProcessingMode.BorderUniform, BorderUniformMode.ExistingBordersOnly);
+
+        using var zip = ZipFile.OpenRead(output);
+        var narrow = Read(zip, NarrowSheet);
+        var stylesOut = Read(zip, Styles);
+        Assert.Equal(("170", "right"), CellFormat(narrow, stylesOut, "B2"));
+        Assert.Empty(narrow.Descendants(Ns + "conditionalFormatting"));
+
+        var tableOut = Read(zip, "xl/tables/table1.xml").Root!.Element(Ns + "tableStyleInfo")!;
+        Assert.Null(tableOut.Attribute("name"));
+        Assert.Equal("0", Attr(tableOut, "showRowStripes"));
+
+        var hiddenRpr = Read(zip, HiddenSheet).Descendants(Ns + "rPr").Single();
+        Assert.Equal("Times New Roman", Attr(hiddenRpr.Element(Ns + "rFont")!, "val"));
+        Assert.Equal("FF000000", Attr(hiddenRpr.Element(Ns + "color")!, "rgb"));
+    }
+
+    [Fact]
+    public void 样式压缩避免超限且门禁拦截超过65490样式上限的工作簿()
+    {
+        var source = MakeWorkbook();
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            var styles = Read(archive, Styles);
+            var xfs = styles.Root!.Element(Ns + "cellXfs")!;
+            var baseCount = xfs.Elements().Count();
+            var rows = new System.Text.StringBuilder("<row r=\"1\"><c r=\"A1\" t=\"str\"><v>项目</v></c><c r=\"B1\" t=\"str\"><v>金额</v></c></row>");
+            for (var i = 0; i < 600; i++)
+            {
+                var idx = baseCount + i;
+                xfs.Add(new XElement(Ns + "xf",
+                    new XAttribute("numFmtId", 0), new XAttribute("fontId", 0), new XAttribute("fillId", 0), new XAttribute("borderId", 0),
+                    new XAttribute("applyAlignment", 1),
+                    new XElement(Ns + "alignment", new XAttribute("indent", i % 15), new XAttribute("textRotation", i % 90))));
+                rows.Append($"<row r=\"{i + 2}\"><c r=\"A{i + 2}\" t=\"str\"><v>行{i}</v></c><c r=\"B{i + 2}\" s=\"{idx}\"><v>{i + 10.5}</v></c></row>");
+            }
+            xfs.SetAttributeValue("count", xfs.Elements().Count());
+            Write(archive, Styles, styles);
+            Write(archive, NarrowSheet, Document("worksheet", $"<sheetData>{rows}</sheetData>"));
+        }
+
+        var output = Path.Combine(directory, "compacted.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, ProcessingMode.NumberFormat | ProcessingMode.BorderUniform, BorderUniformMode.ExistingBordersOnly);
+
+        using (var zip = ZipFile.OpenRead(output))
+        {
+            var finalXfCount = Read(zip, Styles).Root!.Element(Ns + "cellXfs")!.Elements().Count();
+            Assert.True(finalXfCount <= 620, $"压缩后样式数不应翻倍膨胀，实际：{finalXfCount}");
+        }
+
+        var overflow = Path.Combine(directory, "overflow.xlsx");
+        File.Copy(output, overflow);
+        using (var archive = ZipFile.Open(overflow, ZipArchiveMode.Update))
+        {
+            var styles = Read(archive, Styles);
+            var xfs = styles.Root!.Element(Ns + "cellXfs")!;
+            var need = WorkbookIntegrityValidator.MaxExcelCellFormats + 1 - xfs.Elements().Count();
+            for (var i = 0; i < need; i++)
+            {
+                xfs.Add(new XElement(Ns + "xf", new XAttribute("numFmtId", 0), new XAttribute("fontId", 0), new XAttribute("fillId", 0), new XAttribute("borderId", 0)));
+            }
+            xfs.SetAttributeValue("count", xfs.Elements().Count());
+            Write(archive, Styles, styles);
+        }
+
+        var ex = Assert.Throws<InvalidOperationException>(() => new WorkbookIntegrityValidator().Validate(source, overflow));
+        Assert.Contains("超过 Excel 上限", ex.Message);
+    }
+
+    [Fact]
+    public void 兼容缺少样式部件的工作簿并清晰提示StrictOpenXml格式()
+    {
+        var noStyles = MakeWorkbook();
+        using (var archive = ZipFile.Open(noStyles, ZipArchiveMode.Update))
+        {
+            archive.GetEntry(Styles)!.Delete();
+            Write(archive, NarrowSheet, Document("worksheet", """
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>金额</v></c></row>
+                  <row r="2"><c r="A2" t="str"><v>测试</v></c><c r="B2"><v>888</v></c></row>
+                </sheetData>
+                """));
+            Write(archive, WideSheet, Document("worksheet", "<sheetData/>"));
+            Write(archive, HiddenSheet, Document("worksheet", "<sheetData/>"));
+            var rels = Read(archive, "xl/_rels/workbook.xml.rels");
+            rels.Descendants(PackageRel + "Relationship").Where(r => Attr(r, "Target") == "styles.xml").Remove();
+            Write(archive, "xl/_rels/workbook.xml.rels", rels);
+        }
+
+        var noStylesOut = Path.Combine(directory, "no_styles_out.xlsx");
+        var res = new ExcelWorkbookFormatter().FormatFile(noStyles, noStylesOut, ProcessingMode.NumberFormat | ProcessingMode.BorderUniform, BorderUniformMode.ExistingBordersOnly);
+        Assert.Equal(1, res.FormattedCellCount);
+
+        var strictPath = MakeWorkbook(fileName: "strict.xlsx");
+        using (var archive = ZipFile.Open(strictPath, ZipArchiveMode.Update))
+        {
+            Write(archive, Workbook, XDocument.Parse($"""<workbook xmlns="{OpenXmlPackageHelper.StrictSpreadsheetNs}"><sheets/></workbook>"""));
+        }
+
+        var ex = Assert.Throws<InvalidDataException>(() => new ExcelWorkbookFormatter().FormatFile(
+            strictPath, Path.Combine(directory, "strict_out.xlsx"), ProcessingMode.NumberFormat | ProcessingMode.BorderUniform, BorderUniformMode.ExistingBordersOnly));
+        Assert.Contains("Strict Open XML", ex.Message);
+    }
+
+    [Fact]
+    public void 目录联结指向另一源表时_RunBatch拒绝启动且不破坏任何源表()
+    {
+        var rootA = Directory.CreateDirectory(Path.Combine(directory, "srcRoot")).FullName;
+        var sub = Directory.CreateDirectory(Path.Combine(rootA, "sub")).FullName;
+        var file1 = Path.Combine(rootA, "A.xlsx");
+        var file2 = Path.Combine(sub, "A.xlsx");
+        var sample = MakeWorkbook(fileName: "junction_seed.xlsx");
+        File.Copy(sample, file1);
+        File.Copy(sample, file2);
+        var hashBefore = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file2)));
+
+        var junction = Path.Combine(directory, "outJunction");
+        var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junction}\" \"{sub}\"")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        using var proc = System.Diagnostics.Process.Start(psi)!;
+        proc.WaitForExit();
+        Assert.Equal(0, proc.ExitCode);
+
+        try
+        {
+            PlannedFileOperation[] plan = [
+                new(file1, Path.Combine(junction, "A.xlsx")),
+                new(file2, Path.Combine(junction, "sub", "A.xlsx"))
+            ];
+            Assert.Throws<InvalidOperationException>(() => new ExcelWorkbookFormatter().RunBatch(
+                plan, ProcessingMode.NumberFormat | ProcessingMode.BorderUniform, BorderUniformMode.ExistingBordersOnly));
+            Assert.Equal(hashBefore, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file2))));
+        }
+        finally
+        {
+            Directory.Delete(junction, recursive: false);
+        }
     }
 
     [Theory]

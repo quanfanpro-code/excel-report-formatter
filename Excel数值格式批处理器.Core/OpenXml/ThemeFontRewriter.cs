@@ -11,29 +11,40 @@ public sealed class ThemeFontRewriter
     public bool Rewrite(ZipArchive archive, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (archive.GetEntry(ThemePath) is null)
+        var themePath = OpenXmlPackageHelper.FindWorkbookRelationshipTarget(archive, "/theme")
+            ?? (archive.GetEntry(ThemePath) is not null ? ThemePath : null);
+        if (themePath is null)
         {
             return false;
         }
 
-        var theme = OpenXmlPackageHelper.LoadXmlEntry(archive, ThemePath);
-        var scheme = theme.Root?.Element(Ns + "themeElements")?.Element(Ns + "fontScheme")
-            ?? throw new InvalidDataException("主题缺少字体方案。");
+        var theme = OpenXmlPackageHelper.LoadXmlEntry(archive, themePath);
+        var ns = theme.Root?.Name.Namespace ?? Ns;
+        var scheme = theme.Root?.Element(ns + "themeElements")?.Element(ns + "fontScheme");
+        if (scheme is null)
+        {
+            return false;
+        }
         foreach (var name in new[] { "majorFont", "minorFont" })
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var fonts = scheme.Element(Ns + name) ?? throw new InvalidDataException($"主题缺少 {name} 字体组。");
-            var latin = fonts.Element(Ns + "latin");
+            var fonts = scheme.Element(ns + name);
+            if (fonts is null)
+            {
+                continue;
+            }
+
+            var latin = fonts.Element(ns + "latin");
             if (latin is null)
             {
-                latin = new XElement(Ns + "latin");
+                latin = new XElement(ns + "latin");
                 fonts.AddFirst(latin);
             }
 
-            var eastAsian = fonts.Element(Ns + "ea");
+            var eastAsian = fonts.Element(ns + "ea");
             if (eastAsian is null)
             {
-                eastAsian = new XElement(Ns + "ea");
+                eastAsian = new XElement(ns + "ea");
                 latin.AddAfterSelf(eastAsian);
             }
 
@@ -43,7 +54,7 @@ public sealed class ThemeFontRewriter
             foreach (var script in new[] { "Hans", "Hant" })
             {
                 var found = false;
-                foreach (var font in fonts.Elements(Ns + "font"))
+                foreach (var font in fonts.Elements(ns + "font"))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     if ((string?)font.Attribute("script") == script)
@@ -55,8 +66,8 @@ public sealed class ThemeFontRewriter
 
                 if (!found)
                 {
-                    var font = new XElement(Ns + "font", new XAttribute("script", script), new XAttribute("typeface", chinese));
-                    if (fonts.Element(Ns + "extLst") is { } extensions)
+                    var font = new XElement(ns + "font", new XAttribute("script", script), new XAttribute("typeface", chinese));
+                    if (fonts.Element(ns + "extLst") is { } extensions)
                     {
                         extensions.AddBeforeSelf(font);
                     }
@@ -69,7 +80,7 @@ public sealed class ThemeFontRewriter
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        OpenXmlPackageHelper.SaveXmlEntry(archive, ThemePath, theme);
+        OpenXmlPackageHelper.SaveXmlEntry(archive, themePath, theme);
         return true;
     }
 }

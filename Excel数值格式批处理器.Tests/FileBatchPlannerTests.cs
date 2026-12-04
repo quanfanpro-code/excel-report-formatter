@@ -281,6 +281,34 @@ public sealed class FileBatchPlannerTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => new FileBatchPlanner().Plan(request));
     }
 
+    [Fact]
+    public void 输出目录为指向源子目录的目录联结时_应拒绝覆盖另一份源工作簿()
+    {
+        var sourceRoot = Directory.CreateDirectory(Path.Combine(_tempRoot, "源目录")).FullName;
+        var nested = Directory.CreateDirectory(Path.Combine(sourceRoot, "子目录")).FullName;
+        File.WriteAllText(Path.Combine(sourceRoot, "A.xlsx"), "111");
+        File.WriteAllText(Path.Combine(nested, "A.xlsx"), "222");
+        var junction = Path.Combine(_tempRoot, "输出联结");
+        var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junction}\" \"{nested}\"")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        using var proc = System.Diagnostics.Process.Start(psi)!;
+        proc.WaitForExit();
+        Assert.Equal(0, proc.ExitCode);
+
+        try
+        {
+            var request = CreateRequest(InputMode.Folder, [], sourceRoot, true, junction);
+            Assert.Throws<InvalidOperationException>(() => new FileBatchPlanner().Plan(request));
+        }
+        finally
+        {
+            Directory.Delete(junction, recursive: false);
+        }
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempRoot))

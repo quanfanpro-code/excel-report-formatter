@@ -190,8 +190,21 @@ public sealed class HeaderAndColumnAnalyzer
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!rows.TryGetValue(row, out var cells) || IsTitleRow(cells, row)
-                || cells.Count(cell => cell.Text is not null) < 2
                 || !cells.All(cell => cell.Text is not null || IsHeaderYear(cell)))
+            {
+                continue;
+            }
+
+            var textCount = cells.Count(cell => cell.Text is not null);
+            var yearNumbers = cells.Where(cell => cell.Text is null).Select(cell => cell.Number!.Value).ToList();
+            if (yearNumbers.Count >= 2 && !ArePlausibleHeaderYears(yearNumbers))
+            {
+                continue;
+            }
+
+            // 常规表头至少含 2 个文本格；“项目｜2024｜2025”这类 1 个文本格配至少 2 个连续年份且下方存在数据行也识别为表头。
+            var isSingleTextWithYears = textCount == 1 && yearNumbers.Count >= 2 && HasFollowingDataRow(rows, row);
+            if (textCount < 2 && !isSingleTextWithYears)
             {
                 continue;
             }
@@ -215,6 +228,24 @@ public sealed class HeaderAndColumnAnalyzer
             {
                 if (children.All(cell => cell.Text is not null || IsHeaderYear(cell)))
                 {
+                    var numericCells = children.Where(cell => cell.Text is null).ToList();
+                    if (numericCells.Count > 0)
+                    {
+                        // 如果子行同时包含“未纵向合并父列下的新文字”（如“项目”下的“材料”）和数字，这是数据行，不是子表头。
+                        var hasTextUnderUnmergedParent = children.Any(child =>
+                            child.Text is not null
+                            && parents.Any(parent => parent.Column == child.Column && parent.LastColumn == parent.Column && parent.LastRow < row));
+                        if (hasTextUnderUnmergedParent)
+                        {
+                            break;
+                        }
+
+                        if (numericCells.Count >= 2 && !ArePlausibleHeaderYears(numericCells.Select(cell => cell.Number!.Value).ToList()))
+                        {
+                            break;
+                        }
+                    }
+
                     var followsMerge = children.Any(cell => cell.Text is not null)
                         ? row <= mergedThrough
                         : children.All(child => IsUnderMergedHeader(parents, child));
@@ -241,6 +272,34 @@ public sealed class HeaderAndColumnAnalyzer
 
         return end;
     }
+
+    private static bool ArePlausibleHeaderYears(List<double> years)
+    {
+        if (years.Count < 2)
+        {
+            return true;
+        }
+
+        var direction = Math.Sign(years[1] - years[0]);
+        if (direction == 0)
+        {
+            return false;
+        }
+
+        for (var i = 1; i < years.Count; i++)
+        {
+            var diff = (years[i] - years[i - 1]) * direction;
+            if (diff is < 1 or > 5)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool HasFollowingDataRow(SortedDictionary<int, List<SheetCell>> rows, int headerRow) =>
+        rows.Keys.Any(r => r > headerRow);
 
     private static bool IsTitleRow(List<SheetCell> cells, int row)
     {

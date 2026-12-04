@@ -17,17 +17,72 @@ public sealed class FileBatchPlanner
             _ => throw new ArgumentOutOfRangeException(nameof(request.Mode))
         };
 
-        var sourcePaths = plan.Select(item => Path.GetFullPath(item.SourcePath))
+        var sourcePaths = plan.Select(item => ResolveCanonicalPath(item.SourcePath))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var seenOutputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in plan)
         {
-            if (sourcePaths.Contains(Path.GetFullPath(item.OutputPath)))
+            var canonicalOutput = ResolveCanonicalPath(item.OutputPath);
+            if (sourcePaths.Contains(canonicalOutput))
             {
                 throw new InvalidOperationException($"输出路径会覆盖源工作簿：{item.OutputPath}");
+            }
+
+            if (!seenOutputs.Add(canonicalOutput))
+            {
+                throw new InvalidOperationException($"输出路径存在冲突：{item.OutputPath}");
             }
         }
 
         return plan;
+    }
+
+    internal static string ResolveCanonicalPath(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var root = Path.GetPathRoot(full);
+        if (string.IsNullOrEmpty(root))
+        {
+            return full;
+        }
+
+        var relative = full[root.Length..];
+        if (string.IsNullOrEmpty(relative))
+        {
+            return root;
+        }
+
+        var segments = relative.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        var current = root;
+        var resolvedDepth = 0;
+        for (var i = 0; i < segments.Length; i++)
+        {
+            current = Path.Combine(current, segments[i]);
+            if (resolvedDepth >= 32)
+            {
+                continue;
+            }
+
+            FileSystemInfo? target = null;
+            if (Directory.Exists(current))
+            {
+                target = Directory.ResolveLinkTarget(current, returnFinalTarget: true);
+            }
+            else if (File.Exists(current))
+            {
+                target = File.ResolveLinkTarget(current, returnFinalTarget: true);
+            }
+
+            if (target is not null)
+            {
+                resolvedDepth++;
+                var remaining = i + 1 < segments.Length ? Path.Combine(segments[(i + 1)..]) : string.Empty;
+                var combined = string.IsNullOrEmpty(remaining) ? target.FullName : Path.Combine(target.FullName, remaining);
+                return ResolveCanonicalPath(combined);
+            }
+        }
+
+        return Path.GetFullPath(current);
     }
 
     public IReadOnlyList<string> FindSkippedLegacyFiles(BatchRequest request)

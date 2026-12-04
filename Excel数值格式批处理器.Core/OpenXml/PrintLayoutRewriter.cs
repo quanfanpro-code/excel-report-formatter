@@ -6,94 +6,167 @@ namespace Excel数值格式批处理器.Core.OpenXml;
 public sealed class PrintLayoutRewriter
 {
     private static readonly XNamespace Ns = OpenXmlPackageHelper.SpreadsheetNs;
+    private static readonly XNamespace McNs = OpenXmlPackageHelper.MarkupCompatibilityNs;
+    private static readonly XName[] HeaderFooterOrder =
+        "oddHeader oddFooter evenHeader evenFooter firstHeader firstFooter"
+            .Split(' ').Select(Ns.GetName).ToArray();
 
     public void RewriteWorksheet(XDocument worksheetDoc, A4PagePlan plan, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var sheet = worksheetDoc.Root!;
-        var properties = EnsureWorksheetElement(sheet, "sheetPr");
-        var pageProperties = properties.Element(Ns + "pageSetUpPr");
-        if (pageProperties is null)
+        foreach (var properties in EnsureWorksheetElements(sheet, "sheetPr"))
         {
-            pageProperties = new XElement(Ns + "pageSetUpPr");
-            properties.Add(pageProperties);
-        }
+            var pageProperties = properties.Element(Ns + "pageSetUpPr");
+            if (pageProperties is null)
+            {
+                pageProperties = new XElement(Ns + "pageSetUpPr");
+                properties.Add(pageProperties);
+            }
 
-        pageProperties.SetAttributeValue("fitToPage", 1);
+            pageProperties.SetAttributeValue("fitToPage", 1);
+        }
 
         RewriteViews(sheet, pageBreakPreview: true, cancellationToken);
 
-        var options = EnsureWorksheetElement(sheet, "printOptions");
-        options.SetAttributeValue("horizontalCentered", 1);
-        options.SetAttributeValue("gridLines", 0);
+        foreach (var options in EnsureWorksheetElements(sheet, "printOptions"))
+        {
+            options.SetAttributeValue("horizontalCentered", 1);
+            options.SetAttributeValue("gridLines", 0);
+        }
 
-        var margins = EnsureWorksheetElement(sheet, "pageMargins");
-        margins.SetAttributeValue("left", Margin(ExcelFormattingRules.GetTargetLeftMarginInches()));
-        margins.SetAttributeValue("right", Margin(ExcelFormattingRules.GetTargetRightMarginInches()));
-        margins.SetAttributeValue("top", Margin(ExcelFormattingRules.GetTargetTopMarginInches()));
-        margins.SetAttributeValue("bottom", Margin(ExcelFormattingRules.GetTargetBottomMarginInches()));
-        margins.SetAttributeValue("header", Margin(ExcelFormattingRules.GetTargetHeaderMarginInches()));
-        margins.SetAttributeValue("footer", Margin(ExcelFormattingRules.GetTargetFooterMarginInches()));
+        foreach (var margins in EnsureWorksheetElements(sheet, "pageMargins"))
+        {
+            margins.SetAttributeValue("left", Margin(ExcelFormattingRules.GetTargetLeftMarginInches()));
+            margins.SetAttributeValue("right", Margin(ExcelFormattingRules.GetTargetRightMarginInches()));
+            margins.SetAttributeValue("top", Margin(ExcelFormattingRules.GetTargetTopMarginInches()));
+            margins.SetAttributeValue("bottom", Margin(ExcelFormattingRules.GetTargetBottomMarginInches()));
+            margins.SetAttributeValue("header", Margin(ExcelFormattingRules.GetTargetHeaderMarginInches()));
+            margins.SetAttributeValue("footer", Margin(ExcelFormattingRules.GetTargetFooterMarginInches()));
+        }
 
-        var setup = EnsureWorksheetElement(sheet, "pageSetup");
-        setup.SetAttributeValue("paperSize", ExcelFormattingRules.A4PaperSize);
-        setup.Attribute("paperWidth")?.Remove();
-        setup.Attribute("paperHeight")?.Remove();
-        setup.SetAttributeValue("orientation", plan.Orientation == PageOrientation.Portrait ? "portrait" : "landscape");
-        setup.SetAttributeValue("fitToWidth", 1);
-        setup.SetAttributeValue("fitToHeight", plan.FitToHeight);
-        setup.Attribute("scale")?.Remove();
+        foreach (var setup in EnsureWorksheetElements(sheet, "pageSetup"))
+        {
+            setup.SetAttributeValue("paperSize", ExcelFormattingRules.A4PaperSize);
+            setup.Attribute("paperWidth")?.Remove();
+            setup.Attribute("paperHeight")?.Remove();
+            setup.SetAttributeValue("orientation", plan.Orientation == PageOrientation.Portrait ? "portrait" : "landscape");
+            setup.SetAttributeValue("fitToWidth", 1);
+            setup.SetAttributeValue("fitToHeight", plan.FitToHeight);
+            setup.Attribute("scale")?.Remove();
+        }
 
-        EnsureFooter(EnsureWorksheetElement(sheet, "headerFooter"));
+        foreach (var headerFooter in EnsureWorksheetElements(sheet, "headerFooter"))
+        {
+            EnsureFooter(headerFooter);
+        }
+
         sheet.Elements(Ns + "colBreaks").Remove();
     }
 
     internal static void RewriteViews(XElement sheet, bool pageBreakPreview, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var views = EnsureWorksheetElement(sheet, "sheetViews");
-        if (views.Element(Ns + "sheetView") is null)
+        foreach (var views in EnsureWorksheetElements(sheet, "sheetViews"))
         {
-            views.AddFirst(new XElement(Ns + "sheetView", new XAttribute("workbookViewId", 0)));
-        }
-
-        foreach (var view in views.Elements(Ns + "sheetView"))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            view.SetAttributeValue("showZeros", 0);
-            if (pageBreakPreview)
+            if (views.Element(Ns + "sheetView") is null)
             {
-                view.SetAttributeValue("view", "pageBreakPreview");
+                views.AddFirst(new XElement(Ns + "sheetView", new XAttribute("workbookViewId", 0)));
+            }
+
+            foreach (var view in views.Elements(Ns + "sheetView"))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                view.SetAttributeValue("showZeros", 0);
+                if (pageBreakPreview)
+                {
+                    view.SetAttributeValue("view", "pageBreakPreview");
+                }
             }
         }
     }
 
+    internal static SheetBounds? TryReadExistingPrintArea(XDocument workbookDoc, int localSheetIndex)
+    {
+        var defined = workbookDoc.Root?.Element(Ns + "definedNames")?.Elements(Ns + "definedName")
+            .FirstOrDefault(node => (int?)node.Attribute("localSheetId") == localSheetIndex
+                && string.Equals((string?)node.Attribute("name"), "_xlnm.Print_Area", StringComparison.OrdinalIgnoreCase));
+        var formula = defined?.Value?.Trim();
+        if (string.IsNullOrWhiteSpace(formula))
+        {
+            return null;
+        }
+
+        var minRow = int.MaxValue;
+        var maxRow = 0;
+        var minCol = int.MaxValue;
+        var maxCol = 0;
+        var parsedAny = false;
+        foreach (var segment in formula.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var bang = segment.LastIndexOf('!');
+            var rangeText = bang >= 0 ? segment[(bang + 1)..].Trim() : segment;
+            try
+            {
+                var (sr, sc, er, ec) = OpenXmlPackageHelper.ParseRangeReference(rangeText);
+                minRow = Math.Min(minRow, Math.Min(sr, er));
+                maxRow = Math.Max(maxRow, Math.Max(sr, er));
+                minCol = Math.Min(minCol, Math.Min(sc, ec));
+                maxCol = Math.Max(maxCol, Math.Max(sc, ec));
+                parsedAny = true;
+            }
+            catch (FormatException)
+            {
+                return null;
+            }
+        }
+
+        return parsedAny ? new SheetBounds(minRow, maxRow, minCol, maxCol, false) : null;
+    }
+
     private static void EnsureFooter(XElement headerFooter)
     {
-        var oddFooter = headerFooter.Element(Ns + "oddFooter");
-        if (!string.IsNullOrWhiteSpace(oddFooter?.Value)
-            || ((bool?)headerFooter.Attribute("differentFirst") == true
-                && !string.IsNullOrWhiteSpace(headerFooter.Element(Ns + "firstFooter")?.Value))
-            || ((bool?)headerFooter.Attribute("differentOddEven") == true
-                && !string.IsNullOrWhiteSpace(headerFooter.Element(Ns + "evenFooter")?.Value)))
+        EnsureSingleFooterSlot(headerFooter, "oddFooter");
+        if ((bool?)headerFooter.Attribute("differentOddEven") == true)
+        {
+            EnsureSingleFooterSlot(headerFooter, "evenFooter");
+        }
+
+        if ((bool?)headerFooter.Attribute("differentFirst") == true)
+        {
+            EnsureSingleFooterSlot(headerFooter, "firstFooter");
+        }
+    }
+
+    private static void EnsureSingleFooterSlot(XElement headerFooter, string localName)
+    {
+        var slotName = Ns + localName;
+        var footer = headerFooter.Element(slotName);
+        if (!string.IsNullOrWhiteSpace(footer?.Value))
         {
             return;
         }
 
-        if (oddFooter is null)
+        if (footer is null)
         {
-            oddFooter = new XElement(Ns + "oddFooter");
-            if (headerFooter.Element(Ns + "oddHeader") is { } oddHeader)
+            footer = new XElement(slotName);
+            var targetPosition = Array.IndexOf(HeaderFooterOrder, slotName);
+            var next = headerFooter.Elements().FirstOrDefault(child =>
             {
-                oddHeader.AddAfterSelf(oddFooter);
+                var idx = Array.IndexOf(HeaderFooterOrder, child.Name);
+                return idx > targetPosition;
+            });
+            if (next is null)
+            {
+                headerFooter.Add(footer);
             }
             else
             {
-                headerFooter.AddFirst(oddFooter);
+                next.AddBeforeSelf(footer);
             }
         }
 
-        oddFooter.Value = ExcelFormattingRules.DefaultFooterText;
+        footer.Value = ExcelFormattingRules.DefaultFooterText;
     }
 
     public void EnsureDefinedNames(XDocument workbookDoc, int localSheetIndex, A4PagePlan plan)
@@ -119,17 +192,29 @@ public sealed class PrintLayoutRewriter
         }
     }
 
-    private static XElement EnsureWorksheetElement(XElement sheet, string name)
+    private static IReadOnlyList<XElement> EnsureWorksheetElements(XElement sheet, string name)
     {
-        var existing = sheet.Element(Ns + name);
-        if (existing is not null)
+        var targetName = Ns + name;
+        var existing = sheet.Elements(targetName).ToList();
+        foreach (var alt in sheet.Elements(McNs + "AlternateContent"))
+        {
+            foreach (var branch in alt.Elements())
+            {
+                if (branch.Name == McNs + "Choice" || branch.Name == McNs + "Fallback")
+                {
+                    existing.AddRange(branch.Elements(targetName));
+                }
+            }
+        }
+
+        if (existing.Count > 0)
         {
             return existing;
         }
 
-        var element = new XElement(Ns + name);
+        var element = new XElement(targetName);
         OpenXmlPackageHelper.InsertWorksheetElementInOrder(sheet, element);
-        return element;
+        return [element];
     }
 
     private static string Margin(double inches) => inches.ToString("F4", CultureInfo.InvariantCulture);

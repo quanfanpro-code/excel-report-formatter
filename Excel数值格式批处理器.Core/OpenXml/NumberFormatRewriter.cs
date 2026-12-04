@@ -84,8 +84,12 @@ public sealed class NumberFormatRewriter
                     if (!ExcelFormattingRules.IsBuiltInDateFormatId(numFmt) && numFmt is not (>= 27 and <= 36 or >= 50 and <= 54)
                         && !ExcelFormattingRules.IsDateNumberFormat(code))
                     {
-                        var target = ExcelFormattingRules.IsBuiltInPercentageFormatId(numFmt) || ExcelFormattingRules.IsPercentageNumberFormat(code)
-                            ? PercentageFormatId : amountId;
+                        var isLiteralPercent = ExcelFormattingRules.HasLiteralPercentSign(code);
+                        var target = isLiteralPercent
+                            ? numFmt
+                            : ExcelFormattingRules.IsBuiltInPercentageFormatId(numFmt) || ExcelFormattingRules.IsPercentageNumberFormat(code)
+                                ? PercentageFormatId
+                                : amountId;
                         var clone = new XElement(style);
                         clone.SetAttributeValue("numFmtId", target);
                         clone.SetAttributeValue("applyNumberFormat", 1);
@@ -129,6 +133,106 @@ public sealed class NumberFormatRewriter
 
         xfs.SetAttributeValue("count", stylesByIndex.Count);
         return formatted;
+    }
+
+    internal static void CompactCellFormats(XDocument stylesDoc, IReadOnlyList<XDocument> worksheets, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var xfs = stylesDoc.Root?.Element(Ns + "cellXfs");
+        if (xfs is null)
+        {
+            return;
+        }
+
+        var oldStyles = xfs.Elements(Ns + "xf").ToList();
+        if (oldStyles.Count <= 1)
+        {
+            return;
+        }
+
+        var usedIndices = new HashSet<int> { 0 };
+        foreach (var worksheet in worksheets)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var row in worksheet.Root?.Element(Ns + "sheetData")?.Elements(Ns + "row") ?? [])
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if ((int?)row.Attribute("s") is { } rowStyle && rowStyle >= 0 && rowStyle < oldStyles.Count)
+                {
+                    usedIndices.Add(rowStyle);
+                }
+
+                foreach (var cell in row.Elements(Ns + "c"))
+                {
+                    if ((int?)cell.Attribute("s") is { } cellStyle && cellStyle >= 0 && cellStyle < oldStyles.Count)
+                    {
+                        usedIndices.Add(cellStyle);
+                    }
+                }
+            }
+
+            foreach (var col in worksheet.Root?.Elements(Ns + "cols").Elements(Ns + "col") ?? [])
+            {
+                if ((int?)col.Attribute("style") is { } colStyle && colStyle >= 0 && colStyle < oldStyles.Count)
+                {
+                    usedIndices.Add(colStyle);
+                }
+            }
+        }
+
+        var newStyles = new List<XElement>();
+        var dedup = new Dictionary<XNode, int>(XNode.EqualityComparer);
+        var remap = new Dictionary<int, int>();
+        foreach (var oldIndex in usedIndices.Order())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var xf = oldStyles[oldIndex];
+            if (!dedup.TryGetValue(xf, out var newIndex))
+            {
+                newIndex = newStyles.Count;
+                newStyles.Add(xf);
+                dedup.Add(xf, newIndex);
+            }
+
+            remap[oldIndex] = newIndex;
+        }
+
+        if (newStyles.Count == oldStyles.Count)
+        {
+            return;
+        }
+
+        xfs.ReplaceNodes(newStyles);
+        xfs.SetAttributeValue("count", newStyles.Count);
+
+        foreach (var worksheet in worksheets)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var row in worksheet.Root?.Element(Ns + "sheetData")?.Elements(Ns + "row") ?? [])
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if ((int?)row.Attribute("s") is { } rowStyle && remap.TryGetValue(rowStyle, out var mappedRowStyle))
+                {
+                    row.SetAttributeValue("s", mappedRowStyle);
+                }
+
+                foreach (var cell in row.Elements(Ns + "c"))
+                {
+                    if ((int?)cell.Attribute("s") is { } cellStyle && remap.TryGetValue(cellStyle, out var mappedCellStyle))
+                    {
+                        cell.SetAttributeValue("s", mappedCellStyle);
+                    }
+                }
+            }
+
+            foreach (var col in worksheet.Root?.Elements(Ns + "cols").Elements(Ns + "col") ?? [])
+            {
+                if ((int?)col.Attribute("style") is { } colStyle && remap.TryGetValue(colStyle, out var mappedColStyle))
+                {
+                    col.SetAttributeValue("style", mappedColStyle);
+                }
+            }
+        }
     }
 
     private static bool IsNumeric(XElement cell) =>

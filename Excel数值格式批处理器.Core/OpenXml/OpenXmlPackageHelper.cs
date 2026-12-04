@@ -11,9 +11,12 @@ public sealed record WorksheetPartInfo(int LocalSheetIndex, string SheetId, stri
 public static class OpenXmlPackageHelper
 {
     public static readonly XNamespace SpreadsheetNs = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    public static readonly XNamespace StrictSpreadsheetNs = "http://purl.oclc.org/ooxml/spreadsheetml/main";
     public static readonly XNamespace RelNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     public static readonly XNamespace PackageRelNs = "http://schemas.openxmlformats.org/package/2006/relationships";
     public static readonly XNamespace DrawingNs = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    public static readonly XNamespace MarkupCompatibilityNs = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+    public static readonly XNamespace ContentTypesNs = "http://schemas.openxmlformats.org/package/2006/content-types";
 
     private const string WorkbookPath = "xl/workbook.xml";
     private const string WorkbookRelsPath = "xl/_rels/workbook.xml.rels";
@@ -72,21 +75,141 @@ public static class OpenXmlPackageHelper
 
         stream.Position = 0;
         bool hasWorkbook;
+        bool isStrictOpenXml = false;
         try
         {
             using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
-            hasWorkbook = archive.GetEntry(WorkbookPath) is not null;
+            var entry = archive.GetEntry(WorkbookPath);
+            hasWorkbook = entry is not null;
+            if (hasWorkbook)
+            {
+                var doc = LoadXmlEntry(archive, WorkbookPath);
+                isStrictOpenXml = doc.Root?.Name.Namespace == StrictSpreadsheetNs;
+            }
         }
         catch (InvalidDataException exception)
         {
             throw new InvalidDataException("文件不是有效的 .xlsx 压缩包。", exception);
+        }
+        catch (XmlException exception)
+        {
+            throw new InvalidDataException("工作簿内部 XML 结构已损坏。", exception);
         }
 
         if (!hasWorkbook)
         {
             throw new InvalidDataException("文件缺少工作簿部件，不是有效的 .xlsx 文件。");
         }
+
+        if (isStrictOpenXml)
+        {
+            throw new InvalidDataException("暂不支持 Strict Open XML（严格开放格式）工作簿，请在 Excel 中另存为常规 .xlsx 工作簿后再处理。");
+        }
     }
+
+    internal static string? FindWorkbookRelationshipTarget(ZipArchive archive, string relationshipTypeSuffix)
+    {
+        if (archive.GetEntry(WorkbookRelsPath) is null)
+        {
+            return null;
+        }
+
+        var rels = LoadXmlEntry(archive, WorkbookRelsPath).Root;
+        foreach (var relationship in rels?.Elements(PackageRelNs + "Relationship") ?? [])
+        {
+            var type = (string?)relationship.Attribute("Type");
+            if (type is not null && type.EndsWith(relationshipTypeSuffix, StringComparison.OrdinalIgnoreCase))
+            {
+                var target = RequiredAttribute(relationship, "Target");
+                var entryPath = ResolveWorksheetPath(target, (string?)relationship.Attribute("TargetMode"));
+                if (archive.GetEntry(entryPath) is not null)
+                {
+                    return entryPath;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    internal static string EnsureStylesPart(ZipArchive archive)
+    {
+        var existing = FindWorkbookRelationshipTarget(archive, "/styles");
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        const string defaultStylesPath = "xl/styles.xml";
+        if (archive.GetEntry(defaultStylesPath) is not null)
+        {
+            return defaultStylesPath;
+        }
+
+        var stylesDoc = new XDocument(
+            new XDeclaration("1.0", "UTF-8", "yes"),
+            new XElement(SpreadsheetNs + "styleSheet",
+                new XElement(SpreadsheetNs + "fonts", new XAttribute("count", 1),
+                    new XElement(SpreadsheetNs + "font",
+                        new XElement(SpreadsheetNs + "sz", new XAttribute("val", 11)),
+                        new XElement(SpreadsheetNs + "color", new XAttribute("rgb", ExcelFormattingRules.GetPureBlackHex())),
+                        new XElement(SpreadsheetNs + "name", new XAttribute("val", ExcelFormattingRules.GetTargetWesternFontName())))),
+                new XElement(SpreadsheetNs + "fills", new XAttribute("count", 2),
+                    new XElement(SpreadsheetNs + "fill", new XElement(SpreadsheetNs + "patternFill", new XAttribute("patternType", "none"))),
+                    new XElement(SpreadsheetNs + "fill", new XElement(SpreadsheetNs + "patternFill", new XAttribute("patternType", "gray125")))),
+                new XElement(SpreadsheetNs + "borders", new XAttribute("count", 1),
+                    new XElement(SpreadsheetNs + "border",
+                        new XElement(SpreadsheetNs + "left"),
+                        new XElement(SpreadsheetNs + "right"),
+                        new XElement(SpreadsheetNs + "top"),
+                        new XElement(SpreadsheetNs + "bottom"),
+                        new XElement(SpreadsheetNs + "diagonal"))),
+                new XElement(SpreadsheetNs + "cellStyleXfs", new XAttribute("count", 1),
+                    new XElement(SpreadsheetNs + "xf", new XAttribute("numFmtId", 0), new XAttribute("fontId", 0), new XAttribute("fillId", 0), new XAttribute("borderId", 0))),
+                new XElement(SpreadsheetNs + "cellXfs", new XAttribute("count", 1),
+                    new XElement(SpreadsheetNs + "xf", new XAttribute("numFmtId", 0), new XAttribute("fontId", 0), new XAttribute("fillId", 0), new XAttribute("borderId", 0), new XAttribute("xfId", 0)))));
+        SaveXmlEntry(archive, defaultStylesPath, stylesDoc);
+
+        if (archive.GetEntry(WorkbookRelsPath) is not null)
+        {
+            var relsDoc = LoadXmlEntry(archive, WorkbookRelsPath);
+            var relsRoot = relsDoc.Root!;
+            var usedIds = relsRoot.Elements(PackageRelNs + "Relationship")
+                .Select(r => (string?)r.Attribute("Id"))
+                .Where(id => id is not null)
+                .ToHashSet(StringComparer.Ordinal);
+            var idNum = 1;
+            while (usedIds.Contains($"rId{idNum}"))
+            {
+                idNum++;
+            }
+
+            relsRoot.Add(new XElement(PackageRelNs + "Relationship",
+                new XAttribute("Id", $"rId{idNum}"),
+                new XAttribute("Type", RelNs.NamespaceName + "/styles"),
+                new XAttribute("Target", "styles.xml")));
+            SaveXmlEntry(archive, WorkbookRelsPath, relsDoc);
+        }
+
+        if (archive.GetEntry("[Content_Types].xml") is not null)
+        {
+            var ctDoc = LoadXmlEntry(archive, "[Content_Types].xml");
+            var ctRoot = ctDoc.Root!;
+            var hasOverride = ctRoot.Elements(ContentTypesNs + "Override")
+                .Any(o => string.Equals((string?)o.Attribute("PartName"), "/xl/styles.xml", StringComparison.OrdinalIgnoreCase));
+            if (!hasOverride)
+            {
+                ctRoot.Add(new XElement(ContentTypesNs + "Override",
+                    new XAttribute("PartName", "/xl/styles.xml"),
+                    new XAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml")));
+                SaveXmlEntry(archive, "[Content_Types].xml", ctDoc);
+            }
+        }
+
+        return defaultStylesPath;
+    }
+
+    internal static int GetWorksheetElementOrderIndex(XName name) => Array.IndexOf(WorksheetOrder, name);
 
     public static XDocument LoadXmlEntry(ZipArchive archive, string entryPath)
     {

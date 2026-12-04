@@ -18,7 +18,9 @@ public sealed class ExcelWorkbookFormatter
         cancellationToken.ThrowIfCancellationRequested();
         sourcePath = Path.GetFullPath(sourcePath);
         outputPath = Path.GetFullPath(outputPath);
-        if (string.Equals(sourcePath, outputPath, StringComparison.OrdinalIgnoreCase))
+        var canonicalSource = FileBatchPlanner.ResolveCanonicalPath(sourcePath);
+        var canonicalOutput = FileBatchPlanner.ResolveCanonicalPath(outputPath);
+        if (string.Equals(canonicalSource, canonicalOutput, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException("输出路径不能与源工作簿相同。");
         }
@@ -74,32 +76,76 @@ public sealed class ExcelWorkbookFormatter
         BorderUniformMode borderMode, IProgress<BatchRunProgress>? progress = null, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var successes = 0;
-        var formatted = 0;
-        var borders = 0;
-        var failures = new List<string>();
-        foreach (var operation in plan)
+        ValidateBatchCanonicalPaths(plan);
+
+        var sourceLocks = new List<FileStream>();
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            string message;
-            try
+            foreach (var operation in plan)
             {
-                var result = FormatFile(operation.SourcePath, operation.OutputPath, processingModes, borderMode, cancellationToken);
-                successes++;
-                formatted += result.FormattedCellCount;
-                borders += result.BorderTouchedCount;
-                message = $"排版完成：{result.OutputPath}";
-            }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                message = $"处理失败：{operation.SourcePath}，{exception.Message}";
-                failures.Add(message);
+                cancellationToken.ThrowIfCancellationRequested();
+                var fullSource = Path.GetFullPath(operation.SourcePath);
+                if (File.Exists(fullSource))
+                {
+                    sourceLocks.Add(File.Open(fullSource, FileMode.Open, FileAccess.Read, FileShare.Read));
+                }
             }
 
-            progress?.Report(new BatchRunProgress(successes + failures.Count, plan.Count, message));
+            var successes = 0;
+            var formatted = 0;
+            var borders = 0;
+            var failures = new List<string>();
+            foreach (var operation in plan)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string message;
+                try
+                {
+                    var result = FormatFile(operation.SourcePath, operation.OutputPath, processingModes, borderMode, cancellationToken);
+                    successes++;
+                    formatted += result.FormattedCellCount;
+                    borders += result.BorderTouchedCount;
+                    message = $"排版完成：{result.OutputPath}";
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    message = $"处理失败：{operation.SourcePath}，{exception.Message}";
+                    failures.Add(message);
+                }
+
+                progress?.Report(new BatchRunProgress(successes + failures.Count, plan.Count, message));
+            }
+
+            return new BatchRunSummary(successes, failures.Count, formatted, borders, failures.AsReadOnly());
         }
+        finally
+        {
+            foreach (var stream in sourceLocks)
+            {
+                stream.Dispose();
+            }
+        }
+    }
 
-        return new BatchRunSummary(successes, failures.Count, formatted, borders, failures.AsReadOnly());
+    private static void ValidateBatchCanonicalPaths(IReadOnlyList<PlannedFileOperation> plan)
+    {
+        var canonicalSources = plan
+            .Select(item => FileBatchPlanner.ResolveCanonicalPath(item.SourcePath))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var canonicalOutputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in plan)
+        {
+            var canonicalOutput = FileBatchPlanner.ResolveCanonicalPath(item.OutputPath);
+            if (canonicalSources.Contains(canonicalOutput))
+            {
+                throw new InvalidOperationException($"输出路径会覆盖源工作簿：{item.OutputPath}");
+            }
+
+            if (!canonicalOutputs.Add(canonicalOutput))
+            {
+                throw new InvalidOperationException($"批处理中存在指向同一文件的重复输出路径：{item.OutputPath}");
+            }
+        }
     }
 
     private static (int Sheets, int Formatted, int Borders) Rewrite(string path, ProcessingMode modes,
@@ -109,14 +155,18 @@ public sealed class ExcelWorkbookFormatter
         new ThemeFontRewriter().Rewrite(archive, cancellationToken);
         var workbook = OpenXmlPackageHelper.LoadXmlEntry(archive, WorkbookPath);
         var sheets = OpenXmlPackageHelper.ReadWorksheetParts(archive);
-        var styles = OpenXmlPackageHelper.LoadXmlEntry(archive, StylesPath);
-        var sharedStringsDoc = archive.GetEntry(SharedStringsPath) is null ? null
-            : OpenXmlPackageHelper.LoadXmlEntry(archive, SharedStringsPath);
+        var stylesPath = OpenXmlPackageHelper.EnsureStylesPart(archive);
+        var styles = OpenXmlPackageHelper.LoadXmlEntry(archive, stylesPath);
+        var sharedStringsPath = OpenXmlPackageHelper.FindWorkbookRelationshipTarget(archive, "/sharedStrings")
+            ?? (archive.GetEntry(SharedStringsPath) is not null ? SharedStringsPath : null);
+        var sharedStringsDoc = sharedStringsPath is null ? null
+            : OpenXmlPackageHelper.LoadXmlEntry(archive, sharedStringsPath);
         var sharedStrings = StylesheetRewriter.ReadSharedStringValues(sharedStringsDoc?.Root, cancellationToken);
         var styleRewriter = new StylesheetRewriter();
         var styleStats = ExcelFormattingRules.IncludesBorderUniform(modes)
             ? styleRewriter.RewriteGlobalStyle(styles, sharedStringsDoc, borderMode, cancellationToken)
             : styleRewriter.RewriteGlobalStyle(styles, sharedStringsDoc, rewriteBorders: false, cancellationToken);
+        StylesheetRewriter.ClearTableBanding(archive, cancellationToken);
 
         var columnAnalyzer = new HeaderAndColumnAnalyzer();
         var numberRewriter = new NumberFormatRewriter();
@@ -124,14 +174,18 @@ public sealed class ExcelWorkbookFormatter
         var layoutRewriter = new PrintLayoutRewriter();
         var formatNumbers = ExcelFormattingRules.IncludesNumberFormat(modes);
         var formatted = 0;
+        var loadedWorksheets = new List<(string EntryPath, XDocument Document)>(sheets.Count);
         foreach (var part in sheets)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var worksheet = OpenXmlPackageHelper.LoadXmlEntry(archive, part.EntryPath);
+            loadedWorksheets.Add((part.EntryPath, worksheet));
+            StylesheetRewriter.StripVisualColorRules(worksheet.Root!, cancellationToken);
             if (part.State != "visible")
             {
+                StylesheetRewriter.RewriteRichText(worksheet.Root!.Elements(Ns + "sheetData")
+                    .Elements(Ns + "row").Elements(Ns + "c").Elements(Ns + "is"), cancellationToken);
                 PrintLayoutRewriter.RewriteViews(worksheet.Root!, pageBreakPreview: false, cancellationToken);
-                OpenXmlPackageHelper.SaveXmlEntry(archive, part.EntryPath, worksheet);
                 continue;
             }
 
@@ -147,20 +201,28 @@ public sealed class ExcelWorkbookFormatter
                     .Elements(Ns + "row").Elements(Ns + "c").Elements(Ns + "is"), cancellationToken);
             }
 
-            var layout = layoutAnalyzer.Analyze(part.Name, worksheet, sharedStrings, columns, cancellationToken);
+            var existingPrintArea = PrintLayoutRewriter.TryReadExistingPrintArea(workbook, part.LocalSheetIndex);
+            var layout = layoutAnalyzer.Analyze(part.Name, worksheet, sharedStrings, columns, existingPrintArea, cancellationToken);
             layoutRewriter.RewriteWorksheet(worksheet, layout, cancellationToken);
             layoutRewriter.EnsureDefinedNames(workbook, part.LocalSheetIndex, layout);
+        }
+
+        var allDocs = loadedWorksheets.Select(item => item.Document).ToArray();
+        NumberFormatRewriter.CompactCellFormats(styles, allDocs, cancellationToken);
+
+        foreach (var (entryPath, worksheet) in loadedWorksheets)
+        {
             cancellationToken.ThrowIfCancellationRequested();
-            OpenXmlPackageHelper.SaveXmlEntry(archive, part.EntryPath, worksheet);
+            OpenXmlPackageHelper.SaveXmlEntry(archive, entryPath, worksheet);
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        OpenXmlPackageHelper.SaveXmlEntry(archive, StylesPath, styles);
+        OpenXmlPackageHelper.SaveXmlEntry(archive, stylesPath, styles);
         OpenXmlPackageHelper.SaveXmlEntry(archive, WorkbookPath, workbook);
-        if (sharedStringsDoc is not null)
+        if (sharedStringsDoc is not null && sharedStringsPath is not null)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            OpenXmlPackageHelper.SaveXmlEntry(archive, SharedStringsPath, sharedStringsDoc);
+            OpenXmlPackageHelper.SaveXmlEntry(archive, sharedStringsPath, sharedStringsDoc);
         }
 
         return (sheets.Count, formatted, styleStats.BordersUpdated);

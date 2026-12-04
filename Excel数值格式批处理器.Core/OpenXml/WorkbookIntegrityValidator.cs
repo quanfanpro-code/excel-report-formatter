@@ -8,6 +8,14 @@ namespace Excel数值格式批处理器.Core.OpenXml;
 public sealed class WorkbookIntegrityValidator
 {
     private static readonly XNamespace Ns = OpenXmlPackageHelper.SpreadsheetNs;
+    private static readonly XNamespace McNs = OpenXmlPackageHelper.MarkupCompatibilityNs;
+    public const int MaxExcelCellFormats = 65_490;
+    private static readonly HashSet<XName> SingletonWorksheetElements =
+    [
+        Ns + "sheetPr", Ns + "dimension", Ns + "sheetViews", Ns + "sheetFormatPr",
+        Ns + "sheetData", Ns + "mergeCells", Ns + "printOptions", Ns + "pageMargins",
+        Ns + "pageSetup", Ns + "headerFooter"
+    ];
 
     public void Validate(string sourcePath, string outputPath, CancellationToken cancellationToken = default)
     {
@@ -16,8 +24,8 @@ public sealed class WorkbookIntegrityValidator
         {
             using var source = ZipFile.OpenRead(sourcePath);
             using var output = ZipFile.OpenRead(outputPath);
-            var (sourceBook, _, sourceStrings) = ReadWorkbook(source, cancellationToken);
-            var (outputBook, outputStyles, outputStrings) = ReadWorkbook(output, cancellationToken);
+            var (sourceBook, _, sourceStrings) = ReadWorkbook(source, requireStyles: false, cancellationToken);
+            var (outputBook, outputStyles, outputStrings) = ReadWorkbook(output, requireStyles: true, cancellationToken);
             var sourceSheets = OpenXmlPackageHelper.ReadWorksheetParts(source);
             var outputSheets = OpenXmlPackageHelper.ReadWorksheetParts(output);
             if (!ReadSheetIdentities(sourceBook, cancellationToken).SequenceEqual(ReadSheetIdentities(outputBook, cancellationToken))
@@ -26,12 +34,13 @@ public sealed class WorkbookIntegrityValidator
                 throw new InvalidOperationException("工作表清单、顺序、标识或状态与源工作簿不一致。");
             }
 
-            var styleCount = ValidateStyles(outputStyles, cancellationToken);
+            var styleCount = ValidateStyles(outputStyles!, cancellationToken);
             foreach (var sheet in sourceSheets)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var sourceSheet = ReadRoot(source, sheet.EntryPath, Ns + "worksheet");
                 var outputSheet = ReadRoot(output, sheet.EntryPath, Ns + "worksheet");
+                ValidateWorksheetStructure(sheet.Name, outputSheet);
                 if (!ReadMergeReferences(sourceSheet).SequenceEqual(ReadMergeReferences(outputSheet), StringComparer.Ordinal))
                 {
                     throw new InvalidOperationException($"工作表“{sheet.Name}”的合并单元格与源工作簿不一致。");
@@ -51,24 +60,89 @@ public sealed class WorkbookIntegrityValidator
         sheet.Elements(Ns + "mergeCells").Elements(Ns + "mergeCell")
             .Select(merge => (string?)merge.Attribute("ref")).Order(StringComparer.Ordinal);
 
-    private static (XElement Workbook, XElement Styles, IReadOnlyList<string> Strings) ReadWorkbook(
-        ZipArchive archive, CancellationToken cancellationToken)
+    private static (XElement Workbook, XElement? Styles, IReadOnlyList<string> Strings) ReadWorkbook(
+        ZipArchive archive, bool requireStyles, CancellationToken cancellationToken)
     {
         ReadRoot(archive, "[Content_Types].xml", XName.Get("Types", "http://schemas.openxmlformats.org/package/2006/content-types"));
         ReadRoot(archive, "_rels/.rels", OpenXmlPackageHelper.PackageRelNs + "Relationships");
         ReadRoot(archive, "xl/_rels/workbook.xml.rels", OpenXmlPackageHelper.PackageRelNs + "Relationships");
         cancellationToken.ThrowIfCancellationRequested();
-        var styles = ReadRoot(archive, "xl/styles.xml", Ns + "styleSheet");
-        var strings = archive.GetEntry("xl/sharedStrings.xml") is null ? null
-            : ReadRoot(archive, "xl/sharedStrings.xml", Ns + "sst");
 
-        if (archive.GetEntry("xl/theme/theme1.xml") is not null)
+        var stylesPath = OpenXmlPackageHelper.FindWorkbookRelationshipTarget(archive, "/styles")
+            ?? (archive.GetEntry("xl/styles.xml") is not null ? "xl/styles.xml" : null);
+        var styles = stylesPath is not null
+            ? ReadRoot(archive, stylesPath, Ns + "styleSheet")
+            : requireStyles
+                ? throw new InvalidDataException("工作簿缺少样式部件。")
+                : null;
+
+        var sharedStringsPath = OpenXmlPackageHelper.FindWorkbookRelationshipTarget(archive, "/sharedStrings")
+            ?? (archive.GetEntry("xl/sharedStrings.xml") is not null ? "xl/sharedStrings.xml" : null);
+        var strings = sharedStringsPath is null ? null : ReadRoot(archive, sharedStringsPath, Ns + "sst");
+
+        var themePath = OpenXmlPackageHelper.FindWorkbookRelationshipTarget(archive, "/theme")
+            ?? (archive.GetEntry("xl/theme/theme1.xml") is not null ? "xl/theme/theme1.xml" : null);
+        if (themePath is not null)
         {
-            ReadRoot(archive, "xl/theme/theme1.xml", OpenXmlPackageHelper.DrawingNs + "theme");
+            ReadRoot(archive, themePath, OpenXmlPackageHelper.DrawingNs + "theme");
         }
 
         return (ReadRoot(archive, "xl/workbook.xml", Ns + "workbook"), styles,
             StylesheetRewriter.ReadSharedStringValues(strings, cancellationToken));
+    }
+
+    private static void ValidateWorksheetStructure(string sheetName, XElement sheet)
+    {
+        var seenSingletons = new HashSet<XName>();
+        var lastOrderIndex = -1;
+        foreach (var child in sheet.Elements())
+        {
+            if (child.Name == McNs + "AlternateContent")
+            {
+                var branchSingletons = new HashSet<XName>();
+                foreach (var branch in child.Elements())
+                {
+                    if (branch.Name != McNs + "Choice" && branch.Name != McNs + "Fallback")
+                    {
+                        continue;
+                    }
+
+                    foreach (var inner in branch.Elements())
+                    {
+                        if (SingletonWorksheetElements.Contains(inner.Name))
+                        {
+                            branchSingletons.Add(inner.Name);
+                        }
+                    }
+                }
+
+                foreach (var singleton in branchSingletons)
+                {
+                    if (!seenSingletons.Add(singleton))
+                    {
+                        throw new InvalidOperationException($"工作表“{sheetName}”存在重复的结构节点：{singleton.LocalName}。");
+                    }
+                }
+
+                continue;
+            }
+
+            if (SingletonWorksheetElements.Contains(child.Name) && !seenSingletons.Add(child.Name))
+            {
+                throw new InvalidOperationException($"工作表“{sheetName}”存在重复的结构节点：{child.Name.LocalName}。");
+            }
+
+            var orderIndex = OpenXmlPackageHelper.GetWorksheetElementOrderIndex(child.Name);
+            if (orderIndex >= 0)
+            {
+                if (orderIndex < lastOrderIndex)
+                {
+                    throw new InvalidOperationException($"工作表“{sheetName}”节点顺序不符合 OpenXML 规范：{child.Name.LocalName}。");
+                }
+
+                lastOrderIndex = orderIndex;
+            }
+        }
     }
 
     private static XElement ReadRoot(ZipArchive archive, string path, XName expectedName)
@@ -117,6 +191,11 @@ public sealed class WorkbookIntegrityValidator
                     cellStyleCount++;
                 }
             }
+        }
+
+        if (cellStyleCount > MaxExcelCellFormats)
+        {
+            throw new InvalidOperationException($"成品单元格样式数量（{cellStyleCount}）超过 Excel 上限（{MaxExcelCellFormats}）。");
         }
 
         return cellStyleCount;

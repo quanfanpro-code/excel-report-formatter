@@ -13,10 +13,14 @@ public sealed class A4PageLayoutAnalyzer
     private const double LandscapeUsableHeight = 453.55;
 
     public A4PagePlan Analyze(string sheetName, XDocument worksheetDoc, IReadOnlyList<string> sharedStrings,
-        ColumnAnalysisResult columnAnalysis, CancellationToken cancellationToken = default)
+        ColumnAnalysisResult columnAnalysis, CancellationToken cancellationToken = default) =>
+        Analyze(sheetName, worksheetDoc, sharedStrings, columnAnalysis, existingPrintAreaBounds: null, cancellationToken);
+
+    public A4PagePlan Analyze(string sheetName, XDocument worksheetDoc, IReadOnlyList<string> sharedStrings,
+        ColumnAnalysisResult columnAnalysis, SheetBounds? existingPrintAreaBounds, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var bounds = columnAnalysis.Bounds;
+        var bounds = existingPrintAreaBounds is { IsEmpty: false } printBounds ? printBounds : columnAnalysis.Bounds;
         if (bounds.IsEmpty)
         {
             return new A4PagePlan(PageOrientation.Portrait, 1, 0, 0, 0, PortraitUsableWidth, null, null);
@@ -26,6 +30,8 @@ public sealed class A4PageLayoutAnalyzer
         var explicitWidths = ReadColumnWidths(sheet, bounds, cancellationToken);
         var estimatedWidths = new double[explicitWidths.Length];
         var sheetFormat = sheet.Element(Ns + "sheetFormatPr");
+        var defaultColWidth = (double?)sheetFormat?.Attribute("defaultColWidth");
+        var validDefaultColWidth = defaultColWidth > 0 ? Math.Min(defaultColWidth.Value, 255) : (double?)null;
         var defaultHeight = (double?)sheetFormat?.Attribute("defaultRowHeight") ?? 15;
         var implicitHeight = (bool?)sheetFormat?.Attribute("zeroHeight") == true ? 0 : defaultHeight;
         var height = (bounds.MaxRow - bounds.MinRow + 1) * implicitHeight;
@@ -72,7 +78,7 @@ public sealed class A4PageLayoutAnalyzer
         for (var column = bounds.MinColumn; column <= bounds.MaxColumn; column++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            widthInCharacters += explicitWidths[column] ?? Math.Max(estimatedWidths[column], 9);
+            widthInCharacters += explicitWidths[column] ?? validDefaultColWidth ?? Math.Max(estimatedWidths[column], 9);
         }
 
         var contentWidth = widthInCharacters * 5.6;
