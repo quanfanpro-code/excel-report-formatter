@@ -230,6 +230,34 @@ public sealed class FileBatchPlannerTests : IDisposable
     }
 
     [Theory]
+    [InlineData(InputMode.Files, false, 2)]
+    [InlineData(InputMode.Folder, false, 1)]
+    [InlineData(InputMode.Folder, true, 2)]
+    public void 批次规划只处理正常工作簿并报告跳过的旧版和宏表格(InputMode mode, bool recurse, int count)
+    {
+        var nested = Directory.CreateDirectory(Path.Combine(_tempRoot, "子目录")).FullName;
+        var workbook = Path.Combine(_tempRoot, "预算.xlsx");
+        var legacy = Path.Combine(_tempRoot, "旧预算.XLS");
+        var macro = Path.Combine(nested, "宏预算.xlsm");
+        var locked = Path.Combine(_tempRoot, "~$预算.xlsx");
+        var lockedMacro = Path.Combine(_tempRoot, "~$宏预算.xlsm");
+        string[] files = [workbook, legacy, macro, locked, lockedMacro];
+        foreach (var path in files)
+        {
+            File.WriteAllText(path, "");
+        }
+
+        var request = CreateRequest(mode, files, _tempRoot, recurse, null);
+        var planner = new FileBatchPlanner();
+
+        Assert.Equal(workbook, Assert.Single(planner.Plan(request)).SourcePath);
+        var skipped = planner.FindSkippedLegacyFiles(request);
+        Assert.Equal(count, skipped.Count);
+        Assert.Contains(legacy, skipped);
+        Assert.Equal(count == 2, skipped.Contains(macro));
+    }
+
+    [Theory]
     [InlineData(InputMode.Files)]
     [InlineData(InputMode.Folder)]
     public void 输出目录规范化后等于源目录时_应拒绝覆盖源工作簿(InputMode mode)

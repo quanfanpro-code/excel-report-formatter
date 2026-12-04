@@ -14,24 +14,6 @@ public enum BorderUniformMode
     ExistingBordersOnly
 }
 
-public enum CellValueKind
-{
-    Empty,
-    Number,
-    Text,
-    Boolean,
-    Error
-}
-
-public readonly record struct CellInspectionInfo(
-    CellValueKind ValueKind,
-    bool HasFormula,
-    bool IsDateValue,
-    bool IsPercentageFormat,
-    string? NumberFormat);
-
-public readonly record struct BorderStyleOptions(int LineStyle, int Weight, int ColorIndex);
-
 public enum InputMode
 {
     Files,
@@ -80,4 +62,8 @@ public sealed record SingleFileFormatResult(
     string SourcePath, string OutputPath, int SheetCount, int FormattedCellCount, int BorderTouchedCount);
 
 public sealed record BatchRunSummary(
-    int SuccessCount, int FailureCount, int FormattedCellCount, int BorderTouchedCount, IReadOnlyList<string> FailedMessages);
+    int SuccessCount, int FailureCount, int FormattedCellCount, int BorderTouchedCount, IReadOnlyList<string> FailedMessages)
+{
+    public string CompletionMessage => $"成功 {SuccessCount} 个，失败 {FailureCount} 个。"
+        + $"调整数字格式 {FormattedCellCount} 个单元格，统一边框样式 {BorderTouchedCount} 项。";
+}

@@ -117,6 +117,179 @@ public sealed class HeaderAndColumnAnalyzerTests
     }
 
     [Fact]
+    public void 数字年份表头应保护序号行次并读出年份列名()
+    {
+        var worksheet = Worksheet("""
+            <row r="2">
+              <c r="A2" t="str"><v>序号</v></c><c r="B2" t="str"><v>项目</v></c><c r="C2" t="str"><v>行次</v></c>
+              <c r="D2"><v>2024</v></c><c r="E2"><v>2025</v></c>
+            </row>
+            <row r="3"><c r="A3"><v>1</v></c><c r="C3"><v>10</v></c><c r="D3"><v>1000</v></c><c r="E3"><v>2000</v></c></row>
+            <row r="4"><c r="A4"><v>2</v></c><c r="C4"><v>20</v></c><c r="D4"><v>3000</v></c></row>
+            <row r="5"><c r="A5"><v>3</v></c><c r="C5"><v>30</v></c><c r="D5"><v>4000</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((2, 2), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Equal([1, 3], analysis.ExcludedColumns.Order());
+        Assert.Equal("2024", analysis.ColumnHeaders[4]);
+        Assert.Equal("2025", analysis.ColumnHeaders[5]);
+    }
+
+    [Theory]
+    [InlineData("B1:D1", 2023, 2024, 2025, 2)]
+    [InlineData("B1:D1", 1, 2, 3, 2)]
+    [InlineData(null, 1900, 2024, 2100, 2)]
+    [InlineData(null, 1, 2, 99, 1)]
+    public void 数字子表头按合并关系和年份范围判断(string? merge, int first, int second, int third, int end)
+    {
+        var worksheet = Worksheet($"""
+            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>分年度投资</v></c>
+              {(merge is null ? """<c r="D1" t="str"><v>投资金额</v></c>""" : "")}</row>
+            <row r="2"><c r="B2"><v>{first}</v></c><c r="C2"><v>{second}</v></c><c r="D2"><v>{third}</v></c></row>
+            <row r="3"><c r="B3"><v>1000</v></c><c r="C3"><v>2000</v></c><c r="D3"><v>3000</v></c></row>
+            """, merge is null ? [] : [merge]);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, end), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        if (end == 2)
+        {
+            Assert.Equal(merge is null ? $"{second}" : $"分年度投资 {second}", analysis.ColumnHeaders[3]);
+        }
+    }
+
+    [Theory]
+    [InlineData("各年度支出", "n", "2023", "2024")]
+    [InlineData("按年份汇总", "str", "2024年", "2025年")]
+    [InlineData("分月份收入", "str", "1月", "2月")]
+    [InlineData("分月份收入", "str", "11月", "12月")]
+    [InlineData("各期间投入", "str", "Q1", "Q4")]
+    [InlineData("各期间投入", "str", "一季度", "四季度")]
+    [InlineData("各年度支出", "str", "1900", "2100年")]
+    public void 跨列父表头下的具体期间列应参与金额格式化(string group, string cellType, string first, string second)
+    {
+        var worksheet = Worksheet($"""
+            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>{group}</v></c></row>
+            <row r="2"><c r="B2" t="{cellType}"><v>{first}</v></c><c r="C2" t="{cellType}"><v>{second}</v></c></row>
+            <row r="3"><c r="B3"><v>1000</v></c><c r="C3"><v>2000</v></c></row>
+            """, "B1:C1");
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 2), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Equal($"{group} {first}", analysis.ColumnHeaders[2]);
+        Assert.Equal($"{group} {second}", analysis.ColumnHeaders[3]);
+        Assert.Empty(analysis.ExcludedColumns);
+    }
+
+    [Fact]
+    public void 跨列父表头下只有左侧填有具体年份时也应识别子表头()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>按年份汇总</v></c></row>
+            <row r="2"><c r="B2" t="str"><v>2024年</v></c></row>
+            <row r="3"><c r="B3"><v>1000</v></c><c r="C3"><v>2000</v></c></row>
+            """, "B1:C1");
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 2), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Equal("按年份汇总 2024年", analysis.ColumnHeaders[2]);
+        Assert.Equal([3], analysis.ExcludedColumns.Order());
+    }
+
+    [Fact]
+    public void 三层表头的具体期间应继承上层跨列分组关系()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>各期间投入</v></c></row>
+            <row r="2"><c r="B2" t="str"><v>计划</v></c><c r="C2" t="str"><v>实际</v></c></row>
+            <row r="3"><c r="B3" t="str"><v>Q2</v></c><c r="C3" t="str"><v>三季度</v></c></row>
+            <row r="4"><c r="B4"><v>1000</v></c><c r="C4"><v>2000</v></c></row>
+            """, "A1:A3", "B1:C1");
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 3), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Equal("各期间投入 计划 Q2", analysis.ColumnHeaders[2]);
+        Assert.Empty(analysis.ExcludedColumns);
+    }
+
+    [Theory]
+    [InlineData("分年度统计", "笔数")]
+    [InlineData("按期间费用", "天数")]
+    [InlineData("分年度统计", "编号")]
+    [InlineData("分年度统计", "2024年笔数")]
+    [InlineData("分年度投资", "2")]
+    [InlineData("各年度支出", "1899")]
+    [InlineData("各年度支出", "2101年")]
+    [InlineData("分月份收入", "0月")]
+    [InlineData("分月份收入", "13月")]
+    [InlineData("各期间投入", "Q5")]
+    public void 跨列父表头下非具体期间的排除列仍受保护(string group, string leaf)
+    {
+        var worksheet = Worksheet($"""
+            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>{group}</v></c></row>
+            <row r="2"><c r="B2" t="str"><v>{leaf}</v></c><c r="C2" t="str"><v>2024年</v></c></row>
+            <row r="3"><c r="B3"><v>20</v></c><c r="C3"><v>2000</v></c></row>
+            """, "B1:C1");
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 2), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Equal([2], analysis.ExcludedColumns.Order());
+    }
+
+    [Fact]
+    public void 单行表头的年度和月份列仍应排除()
+    {
+        var worksheet = Worksheet("""
+            <row r="1">
+              <c r="A1" t="str"><v>年度</v></c><c r="B1" t="str"><v>月份</v></c><c r="C1" t="str"><v>金额</v></c>
+            </row>
+            <row r="2"><c r="A2"><v>2024</v></c><c r="B2"><v>12</v></c><c r="C2"><v>1000</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 1), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Equal([1, 2], analysis.ExcludedColumns.Order());
+    }
+
+    [Theory]
+    [InlineData("<v>12345.67</v>", 50000)]
+    [InlineData("<v>2024.5</v>", 2025)]
+    [InlineData("<v>377821107</v>", 2025)]
+    [InlineData("<f>2023+1</f><v>2024</v>", 2025)]
+    public void 含金额小数大额整数或公式缓存值的数据行不是表头(string cellValue, int otherValue)
+    {
+        var worksheet = Worksheet($"""
+            <row r="1"><c r="A1" t="str"><v>财务部</v></c><c r="B1" t="str"><v>张三</v></c>
+              <c r="C1">{cellValue}</c><c r="D1"><v>{otherValue}</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((0, 0), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+    }
+
+    [Fact]
+    public void 无关的纵向合并不应把小整数数据行并入表头()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>金额</v></c>
+              <c r="D1" t="str"><v>金额</v></c></row>
+            <row r="2"><c r="B2"><v>1</v></c><c r="C2"><v>2</v></c><c r="D2"><v>3</v></c></row>
+            """, "A1:A2");
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 1), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+    }
+
+    [Fact]
     public void 无合并的复合表头_下行填补上行列空位时应一起识别()
     {
         var worksheet = Worksheet("""

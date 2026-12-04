@@ -17,11 +17,15 @@ public static class ExcelFormattingRules
     public const double FooterMarginCentimeters = 0.8d;
 
     private const double CentimetersPerInch = 2.54d;
+    private static readonly string[] IdentifierKeywords =
+    [
+        "序号", "编号", "代码", "编码", "行次", "栏次", "凭证号", "发票号", "账号", "税号",
+        "邮编", "手机号", "电话号", "联系电话", "办公电话", "附注", "注释", "备注"
+    ];
     private static readonly string[] NonMonetaryKeywords =
     [
-        "序号", "编号", "代码", "编码", "行次", "栏次", "年度", "年份", "月份", "期间",
-        "凭证号", "发票号", "账号", "税号", "手机", "电话", "邮编", "天数", "月数",
-        "笔数", "张数", "人数", "户数", "套数", "件数", "份数", "数量", "期数"
+        "年度", "年份", "月份", "期间", "期数", "天数", "月数", "笔数", "张数",
+        "人数", "户数", "套数", "件数", "份数", "数量", "电话", "手机"
     ];
     private static readonly string[] MonetaryUnitLabels = ["（元）", "（万元）", "(元)", "(万元)"];
     private static readonly string[] MonetaryKeywords =
@@ -56,8 +60,6 @@ public static class ExcelFormattingRules
     public static double GetTargetFooterMarginInches() => FooterMarginCentimeters / CentimetersPerInch;
 
     public static int GetTargetFitToWidth() => 1;
-    public static int GetTargetFitToHeight() => 0;
-    public static BorderStyleOptions GetDefaultBorderStyle() => new(LineStyle: 1, Weight: 2, ColorIndex: 0);
 
     public static bool IncludesNumberFormat(ProcessingMode processingMode) =>
         (processingMode & ProcessingMode.NumberFormat) != 0;
@@ -76,13 +78,28 @@ public static class ExcelFormattingRules
         !string.IsNullOrWhiteSpace(numberFormat)
         && DateFormatTokens.Matches(numberFormat).Any(match => match.Groups["date"].Success);
 
-    public static bool IsNonMonetaryHeaderText(string? headerText) =>
-        !string.IsNullOrWhiteSpace(headerText)
-        && NonMonetaryKeywords.Any(word => headerText.Contains(word, StringComparison.Ordinal))
-        && !MonetaryKeywords.Any(word => headerText.Contains(word, StringComparison.Ordinal));
+    public static bool IsNonMonetaryHeaderText(string? headerText)
+    {
+        var text = headerText?.Trim();
+        if (string.IsNullOrEmpty(text)
+            || text.EndsWith("金额", StringComparison.Ordinal)
+            || MonetaryUnitLabels.Any(unit => text.EndsWith(unit, StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        if (IdentifierKeywords.Any(word => text.Contains(word, StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        if (text.EndsWith('费') || MonetaryKeywords.Any(word => text.Contains(word, StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        return NonMonetaryKeywords.Any(word => text.Contains(word, StringComparison.Ordinal));
+    }
 
     internal static bool IsMonetaryUnitLabel(string? text) => Array.IndexOf(MonetaryUnitLabels, text) >= 0;
-
-    public static bool ShouldFormat(CellInspectionInfo cell) =>
-        cell.ValueKind == CellValueKind.Number && !cell.IsDateValue && !IsDateNumberFormat(cell.NumberFormat);
 }

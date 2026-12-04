@@ -32,6 +32,11 @@ public sealed class WorkbookIntegrityValidator
                 cancellationToken.ThrowIfCancellationRequested();
                 var sourceSheet = ReadRoot(source, sheet.EntryPath, Ns + "worksheet");
                 var outputSheet = ReadRoot(output, sheet.EntryPath, Ns + "worksheet");
+                if (!ReadMergeReferences(sourceSheet).SequenceEqual(ReadMergeReferences(outputSheet), StringComparer.Ordinal))
+                {
+                    throw new InvalidOperationException($"工作表“{sheet.Name}”的合并单元格与源工作簿不一致。");
+                }
+
                 CompareCells(sheet.Name, ReadCells(sourceSheet, sourceStrings, null, cancellationToken),
                     ReadCells(outputSheet, outputStrings, styleCount, cancellationToken));
             }
@@ -41,6 +46,10 @@ public sealed class WorkbookIntegrityValidator
             throw new InvalidOperationException($"工作簿 XML 或压缩包校验失败：{exception.Message}", exception);
         }
     }
+
+    private static IEnumerable<string?> ReadMergeReferences(XElement sheet) =>
+        sheet.Elements(Ns + "mergeCells").Elements(Ns + "mergeCell")
+            .Select(merge => (string?)merge.Attribute("ref")).Order(StringComparer.Ordinal);
 
     private static (XElement Workbook, XElement Styles, IReadOnlyList<string> Strings) ReadWorkbook(
         ZipArchive archive, CancellationToken cancellationToken)

@@ -188,6 +188,32 @@ public sealed class ThemeAndStyleRewriterTests
         Assert.Equal(3, numFmts.Elements().Count());
     }
 
+    [Theory]
+    [InlineData("""<xf xfId="1"/>""")]
+    [InlineData("""<xf xfId="1" applyAlignment="0"><alignment vertical="top"/><protection locked="0"/></xf>""")]
+    public void 金额右对齐保留父样式的有效对齐属性(string childXml)
+    {
+        var styles = Document("styleSheet", $"""
+            <cellStyleXfs><xf/><xf><alignment vertical="center" wrapText="1" indent="2"
+              shrinkToFit="0" textRotation="15" readingOrder="2"/></xf></cellStyleXfs>
+            <cellXfs><xf/>{childXml}</cellXfs>
+            """);
+        var sheet = Document("worksheet", """<sheetData><row r="1"><c r="A1" s="1"><v>1234</v></c></row></sheetData>""");
+        var analysis = new ColumnAnalysisResult(default, 0, 0, new HashSet<int>(), new Dictionary<int, string>());
+
+        Assert.Equal(1, new NumberFormatRewriter().RewriteWorksheet(sheet, styles, analysis));
+
+        var xfs = styles.Root!.Element(Ns + "cellXfs")!;
+        var clone = xfs.Elements().ElementAt(StyleIndex(sheet, "A1"));
+        var parent = styles.Root.Element(Ns + "cellStyleXfs")!.Elements().Last().Element(Ns + "alignment")!;
+        var alignment = Assert.Single(clone.Elements(Ns + "alignment"));
+        Assert.Equal(alignment, clone.Elements().First());
+        Assert.Equal("1", (string?)clone.Attribute("applyAlignment"));
+        Assert.Equal("right", (string?)alignment.Attribute("horizontal"));
+        Assert.Null(parent.Attribute("horizontal"));
+        Assert.All(parent.Attributes(), attribute => Assert.Equal(attribute.Value, (string?)alignment.Attribute(attribute.Name)));
+    }
+
     [Fact]
     public void 重复数字格式编号读取最后一条定义并继续排版()
     {

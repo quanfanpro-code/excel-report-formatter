@@ -21,18 +21,7 @@ public sealed class PrintLayoutRewriter
 
         pageProperties.SetAttributeValue("fitToPage", 1);
 
-        var views = EnsureWorksheetElement(sheet, "sheetViews");
-        if (views.Element(Ns + "sheetView") is null)
-        {
-            views.AddFirst(new XElement(Ns + "sheetView", new XAttribute("workbookViewId", 0)));
-        }
-
-        foreach (var view in views.Elements(Ns + "sheetView"))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            view.SetAttributeValue("showZeros", 0);
-            view.SetAttributeValue("view", "pageBreakPreview");
-        }
+        RewriteViews(sheet, pageBreakPreview: true, cancellationToken);
 
         var options = EnsureWorksheetElement(sheet, "printOptions");
         options.SetAttributeValue("horizontalCentered", 1);
@@ -48,13 +37,49 @@ public sealed class PrintLayoutRewriter
 
         var setup = EnsureWorksheetElement(sheet, "pageSetup");
         setup.SetAttributeValue("paperSize", ExcelFormattingRules.A4PaperSize);
+        setup.Attribute("paperWidth")?.Remove();
+        setup.Attribute("paperHeight")?.Remove();
         setup.SetAttributeValue("orientation", plan.Orientation == PageOrientation.Portrait ? "portrait" : "landscape");
         setup.SetAttributeValue("fitToWidth", 1);
         setup.SetAttributeValue("fitToHeight", plan.FitToHeight);
         setup.Attribute("scale")?.Remove();
 
-        var headerFooter = EnsureWorksheetElement(sheet, "headerFooter");
+        EnsureFooter(EnsureWorksheetElement(sheet, "headerFooter"));
+        sheet.Elements(Ns + "colBreaks").Remove();
+    }
+
+    internal static void RewriteViews(XElement sheet, bool pageBreakPreview, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var views = EnsureWorksheetElement(sheet, "sheetViews");
+        if (views.Element(Ns + "sheetView") is null)
+        {
+            views.AddFirst(new XElement(Ns + "sheetView", new XAttribute("workbookViewId", 0)));
+        }
+
+        foreach (var view in views.Elements(Ns + "sheetView"))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            view.SetAttributeValue("showZeros", 0);
+            if (pageBreakPreview)
+            {
+                view.SetAttributeValue("view", "pageBreakPreview");
+            }
+        }
+    }
+
+    private static void EnsureFooter(XElement headerFooter)
+    {
         var oddFooter = headerFooter.Element(Ns + "oddFooter");
+        if (!string.IsNullOrWhiteSpace(oddFooter?.Value)
+            || ((bool?)headerFooter.Attribute("differentFirst") == true
+                && !string.IsNullOrWhiteSpace(headerFooter.Element(Ns + "firstFooter")?.Value))
+            || ((bool?)headerFooter.Attribute("differentOddEven") == true
+                && !string.IsNullOrWhiteSpace(headerFooter.Element(Ns + "evenFooter")?.Value)))
+        {
+            return;
+        }
+
         if (oddFooter is null)
         {
             oddFooter = new XElement(Ns + "oddFooter");
@@ -68,12 +93,7 @@ public sealed class PrintLayoutRewriter
             }
         }
 
-        if (string.IsNullOrWhiteSpace(oddFooter.Value))
-        {
-            oddFooter.Value = ExcelFormattingRules.DefaultFooterText;
-        }
-
-        sheet.Elements(Ns + "colBreaks").Remove();
+        oddFooter.Value = ExcelFormattingRules.DefaultFooterText;
     }
 
     public void EnsureDefinedNames(XDocument workbookDoc, int localSheetIndex, A4PagePlan plan)

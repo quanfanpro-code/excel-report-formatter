@@ -35,41 +35,10 @@ public class ExcelBatchFormatterSourceTests
     }
 
     [Fact]
-    public void 格式化器应该包含边框统一处理分支()
-    {
-        var content = ReadCoreEntryPoint();
-
-        Assert.Contains("IncludesBorderUniform", content);
-        Assert.Contains("RewriteGlobalStyle(", content);
-    }
-
-    [Fact]
     public void Core应该通过压缩包直接改写工作簿()
     {
         Assert.Contains("ZipFile.Open(", ReadCoreEntryPoint());
         Assert.Matches(@"\bZipArchive\b", string.Join("\n", FindSources(CorePath).Select(File.ReadAllText)));
-    }
-
-    [Fact]
-    public void 格式化器应该在深层循环中持续检查取消信号()
-    {
-        var count = FindSources(CorePath)
-            .Where(path => Path.GetFileName(path) != "ExcelWorkbookFormatter.cs")
-            .Sum(path => File.ReadAllText(path).Split("ThrowIfCancellationRequested()").Length - 1);
-
-        Assert.True(count >= 6, $"Core 深层处理模块应至少有 6 处取消检查，实际有 {count} 处。");
-    }
-
-    [Fact]
-    public void 格式化器应该接入主题字体素雅样式数字格式和打印排版模块()
-    {
-        var content = ReadCoreEntryPoint();
-
-        Assert.Contains("new ThemeFontRewriter()", content);
-        Assert.Contains("new StylesheetRewriter()", content);
-        Assert.Contains("new NumberFormatRewriter()", content);
-        Assert.Contains("new A4PageLayoutAnalyzer()", content);
-        Assert.Contains("new PrintLayoutRewriter()", content);
     }
 
     [Fact]

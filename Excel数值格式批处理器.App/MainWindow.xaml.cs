@@ -166,6 +166,18 @@ public partial class MainWindow : FluentWindow
             var request = BuildRequest();
             var plan = _planner.Plan(request);
             ValidatePlan(plan);
+            var skippedCount = _planner.FindSkippedLegacyFiles(request).Count;
+
+            if (plan.Count > 0)
+            {
+                SetRunningState();
+                ResetLog();
+            }
+
+            if (skippedCount > 0)
+            {
+                AppendLog($"已跳过 {skippedCount} 个旧版/宏表格文件。", LogType.Warning);
+            }
 
             if (plan.Count == 0)
             {
@@ -173,8 +185,6 @@ public partial class MainWindow : FluentWindow
                 return;
             }
 
-            SetRunningState();
-            ResetLog();
             AppendLog($"本次计划排版 {plan.Count} 个文件。自动规则包括{固定处理项说明}。");
 
             _cancellationTokenSource = new CancellationTokenSource();
@@ -183,8 +193,7 @@ public partial class MainWindow : FluentWindow
             var summary = await Task.Run(() => _formatter.RunBatch(
                 plan, request.ProcessingModes, request.BorderUniformMode, progress, token), token);
 
-            var summaryMessage = $"成功 {summary.SuccessCount} 个，失败 {summary.FailureCount} 个。"
-                + $"调整数字格式 {summary.FormattedCellCount} 个单元格，统一边框样式 {summary.BorderTouchedCount} 项。";
+            var summaryMessage = summary.CompletionMessage;
             var rulesMessage = $"自动规则包括{固定处理项说明}。";
             AppendLog($"排版结束。{summaryMessage} {rulesMessage}", summary.FailureCount == 0 ? LogType.Success : LogType.Warning);
             if (!_closeWhenFinished)

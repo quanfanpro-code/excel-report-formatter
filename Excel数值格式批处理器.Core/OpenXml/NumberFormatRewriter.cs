@@ -91,6 +91,15 @@ public sealed class NumberFormatRewriter
                         clone.SetAttributeValue("applyNumberFormat", 1);
                         clone.SetAttributeValue("applyAlignment", 1);
                         var alignment = clone.Element(Ns + "alignment");
+                        if ((alignment is null || (bool?)style.Attribute("applyAlignment") == false)
+                            && (int?)style.Attribute("xfId") is { } parent && parent >= 0 && parent < parentStyles.Length
+                            && parentStyles[parent].Element(Ns + "alignment") is { } inherited)
+                        {
+                            alignment?.Remove();
+                            alignment = new XElement(inherited);
+                            clone.AddFirst(alignment);
+                        }
+
                         if (alignment is null)
                         {
                             alignment = new XElement(Ns + "alignment");

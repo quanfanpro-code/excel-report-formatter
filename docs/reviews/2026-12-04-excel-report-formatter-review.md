@@ -58,3 +58,38 @@
    - 本机 Excel 无任何修复弹窗正常打开；
    - 28 张可见工作表：`bad_a4=[]`、`bad_zeros=[]`、`bad_fit=[]`（竖向 3 张、横向 25 张）；
    - 导出 56 页 PDF：`portrait_pages=4`、`landscape_pages=52`、`non_a4_pages=[]`（100% 标准 A4）。
+
+---
+
+## 五、二轮独立复核缺陷闭环与双样本实机验收（v2.0.1，2026-12-04）
+
+针对独立复核提出的全部问题，逐条核查源码并以本机真实 Excel 实证后，完成以下闭环修复与验证：
+
+### 1. 已全部闭环修复的 6 组属实问题（由 Codex 按 TDD 落地并经逐行复核）
+1. **表头含数字格（如 `2024`、`2025`）与多级合并表头时间子列**（`HeaderAndColumnAnalyzer.cs`）：
+   - 支持表头行包含无公式的 4 位年份（`1900..2100`）与小列号整数，同时严格拒绝小数、大额整数和公式行，避免数据行误判；
+   - 按每列跨列合并关系与叶级子表头通用规则判定，精准区分“各年度支出 → 2023/2024/2025”（金额列）与“分年度统计 → 笔数”（非金额列），零硬编码。
+2. **上级样式 `cellStyleXfs` 对齐属性继承**（`NumberFormatRewriter.cs`）：
+   - 单元格自身未定义 `<alignment>` 或 `applyAlignment="0"` 时，先克隆父样式 `<alignment>`（保留 `wrapText`、`indent`、`vertical` 等属性），再覆盖 `horizontal="right"`。
+3. **列名关键词三层优先级**（`ExcelFormattingRules.cs`）：
+   - 第一层强标识/代码/附注（含 `成本中心代码`、`费用编码`、`资产编号`、`附注`、`注释`、`备注`）优先排除；第二层明确金额与以`费`结尾（含 `电话费`、`手机费`）归金额列；第三层期间/计数/号码列归非金额列。
+4. **打印边界、隐藏表与完整性门禁加固**：
+   - `PrintLayoutRewriter.cs`：设 `paperSize="9"` 时移除残留 `paperWidth`/`paperHeight`；已有页脚判定同时覆盖 `oddFooter`、`firstFooter`（`differentFirst="1"`）与 `evenFooter`（`differentOddEven="1"`）。
+   - `ExcelWorkbookFormatter.cs`：对隐藏工作表同步开启 `showZeros="0"`，不干扰其打印定义名。
+   - `WorkbookIntegrityValidator.cs`：新增逐表 `<mergeCells>` 合并区域一致性比对。
+5. **旧版/宏表格提示与行为测试补强**：
+   - `FileBatchPlanner.cs` 新增 `FindSkippedLegacyFiles`，`MainWindow.xaml.cs` 在日志中明确提示跳过数量；补充多文件失败继续、取消清理与跳过文件查询等真实工作簿行为测试。
+6. **死代码清理**：移除无生产调用的废弃规则方法与类型。
+
+### 2. 关于字体 `<scheme>` 绑定的本机真实 Excel 对比实证
+- 详见 [ADR 0003](../adr/0003-font-binding-without-scheme-for-mixed-cjk-latin.md)：本机中文版 Microsoft Excel 导出 PDF 逐字解析证实，加回 `<scheme val="minor"/>` 会使数字与英文退化为 `SimSun`（宋体），而维持当前移除 `<scheme>` + `Times New Roman` + 同步写入 `theme1.xml` 的方案，在双样本全部 58 页导出 PDF 中均实测为：**中文 100% 渲染为 `SimSun`（宋体），数字与英文 100% 渲染为 `TimesNewRomanPSMT` / `TimesNewRomanPS-BoldMT`**。
+
+### 3. 二轮最新实机验证证据（2026-12-04 实时执行）
+1. **自动化测试**：`dotnet test` **230 项通过，0 失败，0 跳过**；`dotnet build -c Release` **0 警告，0 错误**。
+2. **公开综合边界样本（3 表：含数字年份表头、多级年份子表头、电话费/成本中心代码/附注、继承换行缩进、自定义 `paperWidth/paperHeight`、隐藏表）**：
+   - 耗时 136 ms，`officecli validate` 退出码 0（`Validation passed: no errors found.`）；
+   - `D3=2024`/`E3=2025`/`A4=1`/`C4=10`/`G4=1001`/`H4=1`/`E3(笔数)=12` 均保持原格式未被误改；`D4`/`E4`/`F4(电话费)`/`B3..D3`/`F3(金额)` 均格式为 `#,##0.00;-#,##0.00` 右对齐且完整保留继承的 `vertical=center, wrap=True, indent=2.0`；`paperWidth`/`paperHeight` 已清除；隐藏表 `showZeros="0"` 已开启；
+   - 本机 Excel 只读打开 0 弹窗，导出 2 页 PDF：`non_a4_pdf=[]`，`cjk_fonts=['SimSun']`，`latin_fonts=['TimesNewRomanPS-BoldMT', 'TimesNewRomanPSMT']`。
+3. **28 表大型审计样本复测**：
+   - 耗时 202 ms，`officecli validate` 退出码 0；
+   - 本机 Excel 只读打开 0 弹窗，28 张可见表 `bad_a4=[]`、`bad_zeros=[]`、`bad_fit=[]`，导出 56 页 PDF：`non_a4_pdf=[]`，`cjk_fonts=['SimSun']`，`latin_fonts=['TimesNewRomanPS-BoldMT', 'TimesNewRomanPSMT']`。

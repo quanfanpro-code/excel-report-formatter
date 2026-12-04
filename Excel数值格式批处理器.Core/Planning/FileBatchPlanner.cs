@@ -30,6 +30,21 @@ public sealed class FileBatchPlanner
         return plan;
     }
 
+    public IReadOnlyList<string> FindSkippedLegacyFiles(BatchRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var paths = request.Mode switch
+        {
+            InputMode.Files => request.SelectedFiles,
+            InputMode.Folder => EnumerateFolderFiles(request, "*.xls*"),
+            _ => throw new ArgumentOutOfRangeException(nameof(request.Mode))
+        };
+        return paths.Where(path => Path.GetExtension(path)?.ToLowerInvariant() is (".xls" or ".xlsm") && !IsLockFile(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Order(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
     private static List<PlannedFileOperation> PlanForFiles(BatchRequest request)
     {
         if (request.SelectedFiles.Count == 0)
@@ -53,25 +68,32 @@ public sealed class FileBatchPlanner
 
     private static List<PlannedFileOperation> PlanForFolder(BatchRequest request)
     {
+        return EnumerateFolderFiles(request, "*.xlsx")
+            .Where(IsSupportedExcelFile)
+            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+            .Select(path => new PlannedFileOperation(path,
+                string.IsNullOrWhiteSpace(request.OutputRootDirectory)
+                    ? WithFormattedSuffix(path)
+                    : Path.Combine(request.OutputRootDirectory, Path.GetRelativePath(request.SelectedFolder!, path))))
+            .ToList();
+    }
+
+    private static IEnumerable<string> EnumerateFolderFiles(BatchRequest request, string pattern)
+    {
         if (string.IsNullOrWhiteSpace(request.SelectedFolder))
         {
             throw new ArgumentException("文件夹模式必须提供源目录。");
         }
 
         var option = request.IncludeSubfolders ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
-        return Directory.EnumerateFiles(request.SelectedFolder, "*.xlsx", option)
-            .Where(IsSupportedExcelFile)
-            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
-            .Select(path => new PlannedFileOperation(path,
-                string.IsNullOrWhiteSpace(request.OutputRootDirectory)
-                    ? WithFormattedSuffix(path)
-                    : Path.Combine(request.OutputRootDirectory, Path.GetRelativePath(request.SelectedFolder, path))))
-            .ToList();
+        return Directory.EnumerateFiles(request.SelectedFolder, pattern, option);
     }
 
     private static bool IsSupportedExcelFile(string path) =>
         string.Equals(Path.GetExtension(path), ".xlsx", StringComparison.OrdinalIgnoreCase)
-        && !Path.GetFileName(path).StartsWith("~$", StringComparison.Ordinal);
+        && !IsLockFile(path);
+
+    private static bool IsLockFile(string path) => Path.GetFileName(path).StartsWith("~$", StringComparison.Ordinal);
 
     private static string WithFormattedSuffix(string path) =>
         WithFileNameSuffix(path, "_已排版");

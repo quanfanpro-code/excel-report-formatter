@@ -5,13 +5,20 @@ namespace Excel数值格式批处理器.Tests;
 public class ExcelFormattingRulesTests
 {
     [Fact]
-    public void 默认边框样式_应该是黑色细实线()
+    public void 规则不再暴露废弃的排版方法和类型()
     {
-        var style = ExcelFormattingRules.GetDefaultBorderStyle();
+        var rules = typeof(ExcelFormattingRules);
+        var obsolete = new[]
+        {
+            rules.GetMethod("GetTargetFitToHeight"),
+            rules.GetMethod("GetDefaultBorderStyle"),
+            rules.GetMethod("ShouldFormat"),
+            (System.Reflection.MemberInfo?)rules.Assembly.GetType($"{rules.Namespace}.BorderStyleOptions"),
+            rules.Assembly.GetType($"{rules.Namespace}.CellValueKind"),
+            rules.Assembly.GetType($"{rules.Namespace}.CellInspectionInfo")
+        };
 
-        Assert.Equal(1, style.LineStyle);
-        Assert.Equal(2, style.Weight);
-        Assert.Equal(0, style.ColorIndex);
+        Assert.All(obsolete, member => Assert.Null(member));
     }
 
     [Fact]
@@ -30,43 +37,6 @@ public class ExcelFormattingRulesTests
         Assert.False(ExcelFormattingRules.IncludesBorderUniform(ProcessingMode.None));
     }
 
-    [Fact]
-    public void 边框模式枚举_应该包含整块重画和仅修正已有边框()
-    {
-        Assert.Equal(BorderUniformMode.AllUsedRangeBorders, BorderUniformMode.AllUsedRangeBorders);
-        Assert.Equal(BorderUniformMode.ExistingBordersOnly, BorderUniformMode.ExistingBordersOnly);
-    }
-
-    [Fact]
-    public void 纯数字单元格_应该需要格式化()
-    {
-        var cell = new CellInspectionInfo(CellValueKind.Number, false, false, false, "#,##0");
-
-        var result = ExcelFormattingRules.ShouldFormat(cell);
-
-        Assert.True(result);
-    }
-
-    [Fact]
-    public void 公式结果为数字_应该需要格式化()
-    {
-        var cell = new CellInspectionInfo(CellValueKind.Number, true, false, false, "0.00");
-
-        var result = ExcelFormattingRules.ShouldFormat(cell);
-
-        Assert.True(result);
-    }
-
-    [Fact]
-    public void 日期值_不应该格式化()
-    {
-        var cell = new CellInspectionInfo(CellValueKind.Number, false, true, false, "yyyy-mm-dd");
-
-        var result = ExcelFormattingRules.ShouldFormat(cell);
-
-        Assert.False(result);
-    }
-
     [Theory]
     [InlineData("yyyy-mm-dd")]
     [InlineData("m/d/yyyy")]
@@ -75,13 +45,9 @@ public class ExcelFormattingRulesTests
     [InlineData("m:ss")]
     [InlineData("[mm]:ss")]
     [InlineData("[$-F400]")]
-    public void 日期格式_不应该格式化(string numberFormat)
+    public void 识别日期和累计时间格式(string numberFormat)
     {
-        var cell = new CellInspectionInfo(CellValueKind.Number, false, false, false, numberFormat);
-
-        var result = ExcelFormattingRules.ShouldFormat(cell);
-
-        Assert.False(result);
+        Assert.True(ExcelFormattingRules.IsDateNumberFormat(numberFormat));
     }
 
     [Theory]
@@ -91,13 +57,9 @@ public class ExcelFormattingRulesTests
     [InlineData("0.00\"小时\"")]
     [InlineData("0.00\\m")]
     [InlineData("[Red][<=0]0.00")]
-    public void 非日期数字格式_应该继续格式化(string numberFormat)
+    public void 非日期格式不会触发日期保护(string numberFormat)
     {
-        var cell = new CellInspectionInfo(CellValueKind.Number, false, false, false, numberFormat);
-
-        var result = ExcelFormattingRules.ShouldFormat(cell);
-
-        Assert.True(result);
+        Assert.False(ExcelFormattingRules.IsDateNumberFormat(numberFormat));
     }
 
     [Fact]
@@ -172,6 +134,29 @@ public class ExcelFormattingRulesTests
     [InlineData("期数（元）", false)]
     [InlineData("期数(万元)", false)]
     [InlineData("年度余额", false)]
+    [InlineData("电话费", false)]
+    [InlineData("手机费", false)]
+    [InlineData("年度费用", false)]
+    [InlineData("  办公电话维修费金额  ", false)]
+    [InlineData(" 办公电话（元） ", false)]
+    [InlineData("办公电话(元)", false)]
+    [InlineData("办公电话（万元）", false)]
+    [InlineData("办公电话(万元)", false)]
+    [InlineData("成本中心代码", true)]
+    [InlineData("费用编码", true)]
+    [InlineData("资产编号", true)]
+    [InlineData("成本行次", true)]
+    [InlineData("附注", true)]
+    [InlineData("注释", true)]
+    [InlineData("备注", true)]
+    [InlineData("联系电话", true)]
+    [InlineData("手机号", true)]
+    [InlineData("电话", true)]
+    [InlineData("年度", true)]
+    [InlineData("天数", true)]
+    [InlineData("费用编码（元）说明", true)]
+    [InlineData("备注金额说明", true)]
+    [InlineData(" \t ", false)]
     [InlineData(null, false)]
     public void 非金额表头_应排除非金额列并保留金额列(string? text, bool expected)
     {
@@ -179,16 +164,12 @@ public class ExcelFormattingRulesTests
     }
 
     [Theory]
-    [InlineData(CellValueKind.Text)]
-    [InlineData(CellValueKind.Empty)]
-    [InlineData(CellValueKind.Boolean)]
-    [InlineData(CellValueKind.Error)]
-    public void 非数字类型_不应该格式化(CellValueKind valueKind)
+    [InlineData("0%", true)]
+    [InlineData("0.000%;-0.000%", true)]
+    [InlineData("#,##0.00;-#,##0.00", false)]
+    [InlineData(null, false)]
+    public void 识别自定义百分比数字格式(string? numberFormat, bool expected)
     {
-        var cell = new CellInspectionInfo(valueKind, false, false, false, "General");
-
-        var result = ExcelFormattingRules.ShouldFormat(cell);
-
-        Assert.False(result);
+        Assert.Equal(expected, ExcelFormattingRules.IsPercentageNumberFormat(numberFormat));
     }
 }

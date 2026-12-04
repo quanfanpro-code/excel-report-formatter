@@ -81,7 +81,10 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         Assert.Equal("&C自定义页脚", wide.Descendants(Ns + "oddFooter").Single().Value);
         Assert.Equal(["oddHeader", "oddFooter", "evenHeader"], wide.Descendants(Ns + "headerFooter").Single().Elements()
             .Select(element => element.Name.LocalName));
-        Assert.True(XNode.DeepEquals(Read(original, HiddenSheet), Read(finished, HiddenSheet)));
+        var hidden = Read(finished, HiddenSheet);
+        Assert.Equal("0", Attr(Assert.Single(hidden.Descendants(Ns + "sheetView")), "showZeros"));
+        hidden.Root!.Element(Ns + "sheetViews")!.Remove();
+        Assert.True(XNode.DeepEquals(Read(original, HiddenSheet), hidden));
 
         var names = Read(finished, Workbook).Descendants(Ns + "definedName").ToArray();
         Assert.Equal("'窄表'!$A$1:$E$7", FindName(names, "0", "_xlnm.Print_Area").Value);
@@ -92,11 +95,57 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
     }
 
     [Fact]
+    public void 数字年份作为表头保持原格式并生成重复打印行()
+    {
+        var source = MakeWorkbook();
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            Write(archive, NarrowSheet, Document("worksheet", """
+                <sheetData>
+                  <row r="2"><c r="A2" t="str"><v>序号</v></c><c r="B2" t="str"><v>项目</v></c>
+                    <c r="C2" t="str"><v>行次</v></c><c r="D2"><v>2024</v></c><c r="E2"><v>2025</v></c></row>
+                  <row r="3"><c r="A3"><v>1</v></c><c r="C3"><v>10</v></c><c r="D3"><v>1000</v></c><c r="E3"><v>2000</v></c></row>
+                  <row r="4"><c r="A4"><v>2</v></c><c r="C4"><v>20</v></c><c r="D4"><v>3000</v></c></row>
+                  <row r="5"><c r="A5"><v>3</v></c><c r="C5"><v>30</v></c><c r="D5"><v>4000</v></c></row>
+                </sheetData>
+                """));
+            Write(archive, WideSheet, Document("worksheet", """
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>行次</v></c><c r="C1" t="str"><v>分年度投资</v></c></row>
+                  <row r="2"><c r="C2"><v>2023</v></c><c r="D2"><v>2024</v></c><c r="E2"><v>2025</v></c></row>
+                  <row r="3"><c r="C3"><v>1000</v></c><c r="D3"><v>2000</v></c><c r="E3"><v>3000</v></c></row>
+                </sheetData><mergeCells count="1"><mergeCell ref="C1:E1"/></mergeCells>
+                """));
+        }
+
+        var output = Path.Combine(directory, "数字表头.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode, BorderMode);
+
+        using var finished = ZipFile.OpenRead(output);
+        var narrow = Read(finished, NarrowSheet);
+        var wide = Read(finished, WideSheet);
+        var styles = Read(finished, Styles);
+        var amount = Assert.Single(styles.Descendants(Ns + "numFmt"));
+        Assert.Equal("#,##0.00;-#,##0.00", Attr(amount, "formatCode"));
+        var amountStyle = (Attr(amount, "numFmtId"), "right");
+        Assert.Equal("2024", Cell(narrow, "D2").Element(Ns + "v")!.Value);
+        Assert.Equal("2025", Cell(narrow, "E2").Element(Ns + "v")!.Value);
+        Assert.All(new[] { "D2", "E2", "A3", "A4", "A5", "C3", "C4", "C5" },
+            address => Assert.Null(Attr(Cell(narrow, address), "s")));
+        Assert.All(new[] { "D3", "E3", "D4", "D5" }, address => Assert.Equal(amountStyle, CellFormat(narrow, styles, address)));
+        Assert.All(new[] { "C2", "D2", "E2" }, address => Assert.Null(Attr(Cell(wide, address), "s")));
+        Assert.All(new[] { "C3", "D3", "E3" }, address => Assert.Equal(amountStyle, CellFormat(wide, styles, address)));
+        var names = Read(finished, Workbook).Descendants(Ns + "definedName");
+        Assert.Equal("'窄表'!$1:$2", FindName(names, "0", "_xlnm.Print_Titles").Value);
+        Assert.Equal("'宽表'!$1:$2", FindName(names, "1", "_xlnm.Print_Titles").Value);
+    }
+
+    [Fact]
     public void 新打印节点按规范顺序插入且补齐空白页脚()
     {
         var sheet = Document("worksheet", """
             <sheetPr><outlinePr summaryBelow="0"/></sheetPr><dimension ref="A1"/><sheetData/>
-            <pageSetup scale="85"/><headerFooter differentOddEven="1">
+            <pageSetup scale="85" paperWidth="200mm" paperHeight="300mm"/><headerFooter differentOddEven="1">
               <oddHeader>&amp;L原标题</oddHeader><evenHeader>&amp;L偶数页</evenHeader><firstFooter>&amp;L首页</firstFooter>
             </headerFooter><rowBreaks/><colBreaks/><extLst/>
             """);
@@ -121,6 +170,83 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         var names = book.Descendants(Ns + "definedName").ToArray();
         Assert.Equal(2, names.Length);
         Assert.Equal(plan.PrintAreaFormula, FindName(names, "1", "_xlnm.Print_Area").Value);
+    }
+
+    [Theory]
+    [InlineData("differentFirst", "firstFooter", "")]
+    [InlineData("differentOddEven", "evenFooter", null)]
+    public void 保留已启用的首页或偶数页页脚(string flag, string footer, string? oddFooter)
+    {
+        var sheet = Document("worksheet", $"""
+            <sheetData/><headerFooter {flag}="1">
+              {(oddFooter is null ? "" : $"<oddFooter>{oddFooter}</oddFooter>")}<{footer}>&amp;L原页脚</{footer}>
+            </headerFooter>
+            """);
+        var original = new XElement(sheet.Root!.Element(Ns + "headerFooter")!);
+        var plan = new A4PagePlan(PageOrientation.Portrait, 1, 1, 80, 80, 1, null, null);
+
+        new PrintLayoutRewriter().RewriteWorksheet(sheet, plan);
+
+        Assert.True(XNode.DeepEquals(original, sheet.Root.Element(Ns + "headerFooter")));
+    }
+
+    [Theory]
+    [InlineData("hidden")]
+    [InlineData("veryHidden")]
+    public void 隐藏表只关闭零值显示且不新增打印区域或重复表头(string state)
+    {
+        var source = MakeWorkbook();
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            var book = Read(archive, Workbook);
+            book.Descendants(Ns + "sheet").Single(sheet => Attr(sheet, "name") == "内部").SetAttributeValue("state", state);
+            FindName(book.Descendants(Ns + "definedName"), "2", "_xlnm.Print_Titles").Remove();
+            Write(archive, Workbook, book);
+            Write(archive, HiddenSheet, Document("worksheet", """
+                <sheetViews><sheetView workbookViewId="0" view="normal" showZeros="1"/></sheetViews>
+                <sheetData><row r="1"><c r="A1" s="0"><v>0</v></c></row></sheetData>
+                <pageSetup orientation="landscape" paperSize="5" scale="90"/>
+                """));
+        }
+
+        var output = Path.Combine(directory, "隐藏表.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode, BorderMode);
+
+        using var original = ZipFile.OpenRead(source);
+        using var finished = ZipFile.OpenRead(output);
+        var expected = Read(original, HiddenSheet);
+        expected.Descendants(Ns + "sheetView").Single().SetAttributeValue("showZeros", 0);
+        Assert.True(XNode.DeepEquals(expected, Read(finished, HiddenSheet)));
+        Assert.DoesNotContain(Read(finished, Workbook).Descendants(Ns + "definedName"), name => Attr(name, "localSheetId") == "2");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void 完整性门禁拒绝成品删除或改动合并区域(bool remove)
+    {
+        var source = MakeWorkbook();
+        var output = Path.Combine(directory, "合并区域被改动.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode, BorderMode);
+        using (var archive = ZipFile.Open(output, ZipArchiveMode.Update))
+        {
+            var sheet = Read(archive, NarrowSheet);
+            var merge = sheet.Descendants(Ns + "mergeCell").First();
+            if (remove)
+            {
+                merge.Remove();
+            }
+            else
+            {
+                merge.SetAttributeValue("ref", "A1:D1");
+            }
+
+            Write(archive, NarrowSheet, sheet);
+        }
+
+        var exception = Assert.Throws<InvalidOperationException>(() => new WorkbookIntegrityValidator().Validate(source, output));
+
+        Assert.Equal("工作表“窄表”的合并单元格与源工作簿不一致。", exception.Message);
     }
 
     [Theory]
@@ -151,28 +277,40 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         Assert.Contains(expectedMessage, exception.Message);
     }
 
-    [Fact]
-    public void 批处理中记录加密与坏包并继续处理正常文件()
+    [Theory]
+    [InlineData(true, "加密")]
+    [InlineData(false, "有效的 .xlsx")]
+    public void 批处理中报告失败消息并继续处理正常文件(bool encrypted, string reason)
     {
-        var encrypted = Path.Combine(directory, "加密.xlsx");
-        File.WriteAllBytes(encrypted, [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
-        var invalid = Path.Combine(directory, "坏包.xlsx");
-        File.WriteAllText(invalid, "不是 Excel", Encoding.UTF8);
+        var invalid = Path.Combine(directory, "无法打开.xlsx");
+        if (encrypted)
+        {
+            File.WriteAllBytes(invalid, [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        }
+        else
+        {
+            File.WriteAllText(invalid, "不是 Excel", Encoding.UTF8);
+        }
+
         var output = Path.Combine(directory, "成品");
-        var operations = new[] { encrypted, invalid, MakeWorkbook() }
+        var operations = new[] { invalid, MakeWorkbook() }
             .Select(path => new PlannedFileOperation(path, Path.Combine(output, Path.GetFileName(path)))).ToArray();
         var events = new ProgressLog();
 
         var result = new ExcelWorkbookFormatter().RunBatch(operations, FullMode, BorderMode, events);
 
         Assert.Equal(1, result.SuccessCount);
-        Assert.Equal(2, result.FailureCount);
-        Assert.Contains("加密", result.FailedMessages[0]);
-        Assert.Contains("有效的 .xlsx", result.FailedMessages[1]);
-        Assert.Equal([1, 2, 3], events.Events.Select(progress => progress.ProcessedCount));
-        Assert.All(events.Events, progress => Assert.Equal(3, progress.TotalCount));
-        Assert.Equal(operations[2].OutputPath, Assert.Single(Directory.GetFiles(output)));
+        Assert.Equal(1, result.FailureCount);
+        var failedMessage = Assert.Single(result.FailedMessages);
+        Assert.StartsWith($"处理失败：{invalid}，", failedMessage);
+        Assert.Contains(reason, failedMessage);
+        Assert.Equal(new BatchRunProgress(1, 2, failedMessage), events.Events[0]);
+        Assert.Equal(new BatchRunProgress(2, 2, $"排版完成：{operations[1].OutputPath}"), events.Events[1]);
+        Assert.Equal(2, events.Events.Count);
+        Assert.Equal(operations[1].OutputPath, Assert.Single(Directory.GetFiles(output)));
         Assert.Empty(TemporaryFiles());
+        Assert.Equal($"成功 1 个，失败 1 个。调整数字格式 {result.FormattedCellCount} 个单元格，统一边框样式 {result.BorderTouchedCount} 项。",
+            result.CompletionMessage);
     }
 
     [Fact]
@@ -203,20 +341,26 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
     }
 
     [Fact]
-    public void 处理中取消会清理临时文件并保留旧成品()
+    public void 批处理中取消会清理临时文件并保留已完成及旧成品()
     {
-        var source = MakeWorkbook(extraRows: 40_000);
+        var firstSource = MakeWorkbook();
+        var secondSource = MakeWorkbook(extraRows: 40_000, fileName: "第二份.xlsx");
+        var firstOutput = Path.Combine(directory, "已完成.xlsx");
         var output = Path.Combine(directory, "既有成品.xlsx");
+        PlannedFileOperation[] plan = [new(firstSource, firstOutput), new(secondSource, output)];
         File.WriteAllBytes(output, [4, 5, 6]);
+        var events = new ProgressLog();
         using var cancellation = new CancellationTokenSource();
-        using var watcher = new FileSystemWatcher(directory, "*.tmp.xlsx") { NotifyFilter = NotifyFilters.FileName };
+        using var watcher = new FileSystemWatcher(directory, ".既有成品.*.tmp.xlsx") { NotifyFilter = NotifyFilters.FileName };
         watcher.Created += (_, _) => cancellation.Cancel();
         watcher.EnableRaisingEvents = true;
 
-        Assert.ThrowsAny<OperationCanceledException>(() => new ExcelWorkbookFormatter().FormatFile(
-            source, output, FullMode, BorderMode, cancellation.Token));
+        Assert.ThrowsAny<OperationCanceledException>(() => new ExcelWorkbookFormatter().RunBatch(
+            plan, FullMode, BorderMode, events, cancellation.Token));
 
         Assert.True(cancellation.IsCancellationRequested);
+        Assert.Equal(new BatchRunProgress(1, 2, $"排版完成：{firstOutput}"), Assert.Single(events.Events));
+        new WorkbookIntegrityValidator().Validate(firstSource, firstOutput);
         Assert.Equal(new byte[] { 4, 5, 6 }, File.ReadAllBytes(output));
         Assert.Empty(TemporaryFiles());
     }
@@ -258,9 +402,9 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         Assert.Equal("Times New Roman", Attr(sheet.Descendants(Ns + "rFont").Single(), "val"));
     }
 
-    private string MakeWorkbook(int extraRows = 0)
+    private string MakeWorkbook(int extraRows = 0, string fileName = "原表.xlsx")
     {
-        var source = Path.Combine(directory, "原表.xlsx");
+        var source = Path.Combine(directory, fileName);
         using var zip = ZipFile.Open(source, ZipArchiveMode.Create);
         var overrides = new Dictionary<string, string>
         {
@@ -427,6 +571,8 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         Assert.Equal(orientation, Attr(setup, "orientation"));
         Assert.Equal("1", Attr(setup, "fitToWidth"));
         Assert.Null(setup.Attribute("scale"));
+        Assert.Null(setup.Attribute("paperWidth"));
+        Assert.Null(setup.Attribute("paperHeight"));
     }
 
     private static (string? Format, string? Alignment) CellFormat(XDocument sheet, XDocument styles, string address)

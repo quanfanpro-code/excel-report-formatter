@@ -115,13 +115,15 @@ public sealed class ExcelWorkbookFormatter
         foreach (var part in sheets)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var worksheet = OpenXmlPackageHelper.LoadXmlEntry(archive, part.EntryPath);
             if (part.State != "visible")
             {
+                PrintLayoutRewriter.RewriteViews(worksheet.Root!, pageBreakPreview: false, cancellationToken);
+                OpenXmlPackageHelper.SaveXmlEntry(archive, part.EntryPath, worksheet);
                 continue;
             }
 
             EnsureWorkbookView(workbook.Root!, part.LocalSheetIndex);
-            var worksheet = OpenXmlPackageHelper.LoadXmlEntry(archive, part.EntryPath);
             var columns = columnAnalyzer.Analyze(worksheet, sharedStrings, cancellationToken);
             if (formatNumbers)
             {

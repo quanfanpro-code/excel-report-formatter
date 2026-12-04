@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Globalization;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Excel数值格式批处理器.Core.OpenXml;
 
@@ -8,6 +9,8 @@ namespace Excel数值格式批处理器.Core.Analysis;
 public sealed class HeaderAndColumnAnalyzer
 {
     private static readonly XNamespace Ns = OpenXmlPackageHelper.SpreadsheetNs;
+    private static readonly Regex SpecificPeriodLabel = new(
+        @"\A(?:(?:19[0-9]{2}|20[0-9]{2}|2100)年?|(?:[1-9]|1[0-2])月|[Qq][1-4]|[一二三四]季度)\z");
 
     public ColumnAnalysisResult Analyze(
         XDocument worksheetDoc, IReadOnlyList<string> sharedStrings, CancellationToken cancellationToken = default)
@@ -22,10 +25,16 @@ public sealed class HeaderAndColumnAnalyzer
         var (headerStart, headerEnd) = FindHeaderRows(rows, bounds, cancellationToken);
         var headers = ReadColumnHeaders(rows, headerStart, headerEnd, cancellationToken);
         var excluded = new HashSet<int>();
-        foreach (var (column, text) in headers)
+        foreach (var (column, header) in headers)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (ExcelFormattingRules.IsNonMonetaryHeaderText(text))
+            if (header.HasMergedParent && SpecificPeriodLabel.IsMatch(header.LeafText))
+            {
+                continue;
+            }
+
+            if ((header.HasMergedParent && ExcelFormattingRules.IsNonMonetaryHeaderText(header.LeafText))
+                || ExcelFormattingRules.IsNonMonetaryHeaderText(header.Text))
             {
                 excluded.Add(column);
             }
@@ -36,13 +45,14 @@ public sealed class HeaderAndColumnAnalyzer
             excluded.Add(bounds.MinColumn);
         }
 
-        return new ColumnAnalysisResult(bounds, headerStart, headerEnd, excluded.ToFrozenSet(), headers.ToFrozenDictionary());
+        return new ColumnAnalysisResult(bounds, headerStart, headerEnd, excluded.ToFrozenSet(),
+            headers.ToFrozenDictionary(entry => entry.Key, entry => entry.Value.Text));
     }
 
-    private static Dictionary<int, string> ReadColumnHeaders(
+    private static Dictionary<int, ColumnHeader> ReadColumnHeaders(
         SortedDictionary<int, List<SheetCell>> rows, int start, int end, CancellationToken cancellationToken)
     {
-        var headers = new Dictionary<int, string>();
+        var headers = new Dictionary<int, ColumnHeader>();
         for (var row = start; row > 0 && row <= end; row++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -54,7 +64,8 @@ public sealed class HeaderAndColumnAnalyzer
             foreach (var cell in cells)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (cell.Text is not { } text)
+                var text = cell.Text ?? cell.Number?.ToString("0", CultureInfo.InvariantCulture);
+                if (text is null)
                 {
                     continue;
                 }
@@ -62,7 +73,12 @@ public sealed class HeaderAndColumnAnalyzer
                 for (var column = cell.Column; column <= cell.LastColumn; column++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    headers[column] = headers.TryGetValue(column, out var parent) ? $"{parent} {text}" : text;
+                    var hasPrevious = headers.TryGetValue(column, out var previous);
+                    headers[column] = new ColumnHeader(
+                        hasPrevious ? $"{previous.Text} {text}" : text,
+                        text,
+                        previous.HasMergedParent || previous.LeafMergedThroughRow < row,
+                        cell.LastColumn > cell.Column ? cell.LastRow : null);
                 }
             }
         }
@@ -107,7 +123,8 @@ public sealed class HeaderAndColumnAnalyzer
                     column++;
                 }
 
-                var (hasValue, text, number) = ReadCellValue(element, sharedStrings);
+                var hasFormula = element.Element(Ns + "f") is not null;
+                var (hasValue, text, number) = ReadCellValue(element, sharedStrings, hasFormula);
                 if (!hasValue)
                 {
                     continue;
@@ -120,7 +137,7 @@ public sealed class HeaderAndColumnAnalyzer
                     rows.Add(rowIndex, cells);
                 }
 
-                cells.Add(new SheetCell(column, lastColumn, lastRow, text, number));
+                cells.Add(new SheetCell(column, lastColumn, lastRow, text, number, hasFormula));
                 minRow = Math.Min(minRow, rowIndex);
                 minColumn = Math.Min(minColumn, column);
                 maxRow = Math.Max(maxRow, lastRow);
@@ -135,11 +152,10 @@ public sealed class HeaderAndColumnAnalyzer
     }
 
     private static (bool HasValue, string? Text, double? Number) ReadCellValue(
-        XElement cell, IReadOnlyList<string> sharedStrings)
+        XElement cell, IReadOnlyList<string> sharedStrings, bool hasFormula)
     {
         var type = (string?)cell.Attribute("t");
         var value = (string?)cell.Element(Ns + "v");
-        var hasFormula = cell.Element(Ns + "f") is not null;
         if (type is "s" or "inlineStr" or "str")
         {
             var text = type switch
@@ -173,8 +189,9 @@ public sealed class HeaderAndColumnAnalyzer
         for (var row = bounds.MinRow; row <= searchEnd; row++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!rows.TryGetValue(row, out var cells) || cells.Count < 2 || cells.Any(cell => cell.Text is null)
-                || IsTitleRow(cells, row))
+            if (!rows.TryGetValue(row, out var cells) || IsTitleRow(cells, row)
+                || cells.Count(cell => cell.Text is not null) < 2
+                || !cells.All(cell => cell.Text is not null || IsHeaderLikeNumber(cell)))
             {
                 continue;
             }
@@ -196,11 +213,25 @@ public sealed class HeaderAndColumnAnalyzer
             cancellationToken.ThrowIfCancellationRequested();
             if (rows.TryGetValue(row, out var children))
             {
-                if (children.Any(cell => cell.Text is null)
-                    || (row > mergedThrough && !IsHeaderContinuation(parents, children)))
+                if (!children.All(cell => cell.Text is not null || IsHeaderLikeNumber(cell)))
                 {
                     break;
                 }
+
+                if (children.All(cell => cell.Text is null))
+                {
+                    var underMergedHeader = children.All(child => IsUnderMergedHeader(parents, child));
+                    if (!underMergedHeader && (children.Any(cell => cell.Number is not (>= 1900 and <= 2100))
+                        || !IsHeaderContinuation(parents, children)))
+                    {
+                        break;
+                    }
+                }
+                else if (row > mergedThrough && !IsHeaderContinuation(parents, children))
+                {
+                    break;
+                }
+
                 mergedThrough = Math.Max(mergedThrough, children.Max(cell => cell.LastRow));
                 parents = children;
             }
@@ -226,6 +257,10 @@ public sealed class HeaderAndColumnAnalyzer
         return cells.Any(cell => cell.LastColumn > cell.Column && (cell.LastColumn - cell.Column + 1) * 5 >= width * 4);
     }
 
+    private static bool IsHeaderLikeNumber(SheetCell cell) =>
+        !cell.HasFormula && cell.Number is { } number && number == Math.Truncate(number)
+        && number is >= 1900 and <= 2100 or >= 1 and <= 99;
+
     private static bool IsHeaderContinuation(List<SheetCell> parents, List<SheetCell> children)
     {
         // 用合并列、列空位和单独的金额单位判断表头层级。
@@ -243,13 +278,18 @@ public sealed class HeaderAndColumnAnalyzer
 
         if (children.Count == 1)
         {
-            var column = children[0].Column;
-            return parents.Any(parent => column > parent.Column && column <= parent.LastColumn);
+            var child = children[0];
+            return parents.Any(parent => child.Column > parent.Column && child.Column <= parent.LastColumn)
+                || (child.Text is { } text && SpecificPeriodLabel.IsMatch(text) && IsUnderMergedHeader(parents, child));
         }
 
         var parentColumns = parents.Select(parent => parent.Column).ToHashSet();
         return children.Any(child => !parentColumns.Contains(child.Column));
     }
+
+    private static bool IsUnderMergedHeader(List<SheetCell> parents, SheetCell child) =>
+        parents.Any(parent => parent.LastColumn > parent.Column
+            && parent.Column <= child.Column && child.LastColumn <= parent.LastColumn);
 
     private static bool HasSerialNumbers(SortedDictionary<int, List<SheetCell>> rows, int firstColumn, int headerEnd,
         CancellationToken cancellationToken)
@@ -288,5 +328,6 @@ public sealed class HeaderAndColumnAnalyzer
         return count >= 3;
     }
 
-    private readonly record struct SheetCell(int Column, int LastColumn, int LastRow, string? Text, double? Number);
+    private readonly record struct ColumnHeader(string Text, string LeafText, bool HasMergedParent, int? LeafMergedThroughRow);
+    private readonly record struct SheetCell(int Column, int LastColumn, int LastRow, string? Text, double? Number, bool HasFormula);
 }
