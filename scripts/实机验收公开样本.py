@@ -9,7 +9,7 @@
    - 两份格式依赖样本分别验证工作表中的公式和名称管理器中的公式；
    - 实务复核样本 8 张表：第 120 行带图表默认打印范围、横向年度金额、表前信息行与补零编号、
      成本分摊系数、千元与日期换字体防井号、主题色页眉页脚、表前日期单位、首列具体年度；
-   - 格式保护宽度样本 2 张表：CELL 公式保护下四位小数千元与十二磅日期列宽、复合系数。
+   - 格式保护宽度样本 3 张表：CELL 公式保护下四位小数千元与十二磅日期列宽、复合系数、表前十二磅日期列宽。
 2. 调用仓库内当前编译的 Excel数值格式批处理器.Core 引擎完成排版；
 3. 校验排版后的单元格格式、对齐继承、打印设置、单位缩放、列宽与页眉页脚；
 4. 默认严格模式：缺少 officecli、Microsoft Excel 自动化或 PDF 字体检查依赖时直接以非零退出码失败；
@@ -440,6 +440,15 @@ def build_v217_sample(path: Path) -> None:
     )
     ws2["A2"], ws2["B2"], ws2["C2"], ws2["D2"], ws2["E2"] = ("甲", 0.0049, 0.0051, 10, 490000)
 
+    # 表 3：受保护工作簿的表前十二磅日期位于业务表头上方，窄列也必须拓宽防井号。
+    ws3 = wb.create_sheet("表前日期保护")
+    ws3["A1"], ws3["B1"] = "编制日期", datetime(2025, 12, 31)
+    ws3["B1"].number_format = "yyyy-mm-dd"
+    ws3["B1"].font = Font(name="微软雅黑", size=12)
+    ws3["A2"], ws3["B2"] = "项目", "日期"
+    ws3["A3"] = "甲"
+    ws3.column_dimensions["B"].width = 8
+
     wb.save(path)
 
 
@@ -808,6 +817,14 @@ def verify_v217_sample(path: Path, formatted_stdout: str) -> None:
         assert coefficients[coord].number_format == "General", (
             f"复合系数或年限被误改: {coord}={coefficients[coord].number_format}"
         )
+
+    pre_header = wb["表前日期保护"]
+    assert pre_header["B1"].number_format == "yyyy-mm-dd", (
+        f"表前日期格式被改写: {pre_header['B1'].number_format}"
+    )
+    assert pre_header.column_dimensions["B"].width >= 14.5, (
+        f"表前十二磅日期列宽不足: {pre_header.column_dimensions['B'].width}"
+    )
 
     print("V217_XML_CHECKS=PASS")
 
@@ -1252,6 +1269,11 @@ def verify_v217_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
             )
             assert coefficients.Range("C2").Text.strip() == "0.0051", (
                 f"费用分摊系数显示异常: {coefficients.Range('C2').Text!r}"
+            )
+            pre_header = wb.Worksheets("表前日期保护")
+            pre_header_date = pre_header.Range("B1").Text.strip()
+            assert "#" not in pre_header_date and pre_header_date == "2025-12-31", (
+                f"表前十二磅日期显示异常: {pre_header_date!r}"
             )
 
             if pdf_path.exists():

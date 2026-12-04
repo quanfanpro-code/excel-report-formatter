@@ -289,6 +289,10 @@ public class ExcelFormattingRulesTests
     [InlineData("2024年1-12月", false)]
     [InlineData("2025年度（审定）", false)]
     [InlineData("2024年笔数", true)]
+    [InlineData("2025年排名", true)]
+    [InlineData("2025年名次", true)]
+    [InlineData("2025年排序", true)]
+    [InlineData("2025年顺位", true)]
     [InlineData(" \t ", false)]
     [InlineData(null, false)]
     public void 非金额表头_应排除非金额列并保留金额列(string? text, bool expected)
@@ -330,6 +334,20 @@ public class ExcelFormattingRulesTests
     public void 具体四位年份列名应识别为横向年度金额列(string? text, bool expected)
     {
         Assert.Equal(expected, ExcelFormattingRules.ContainsSpecificYearLabel(text));
+    }
+
+    [Theory]
+    [InlineData("2025年度", true)]
+    [InlineData("2024年金额", true)]
+    [InlineData("2025年排名", false)]
+    [InlineData("2025年名次", false)]
+    [InlineData("2025年数量", false)]
+    [InlineData("2025年编码", false)]
+    [InlineData("年度", false)]
+    [InlineData(null, false)]
+    public void 具体年份横向列_先排除明确非金额词(string? text, bool expected)
+    {
+        Assert.Equal(expected, ExcelFormattingRules.IsSpecificYearAmountHeader(text));
     }
 
     [Theory]

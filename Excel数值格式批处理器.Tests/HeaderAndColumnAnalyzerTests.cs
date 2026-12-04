@@ -751,6 +751,85 @@ public sealed class HeaderAndColumnAnalyzerTests
         Assert.Empty(analysis.ExcludedColumns);
     }
 
+    [Fact]
+    public void 首列具体年度排名应保持整数序号()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>2025年排名</v></c><c r="B1" t="str"><v>项目</v></c><c r="C1" t="str"><v>金额</v></c></row>
+            <row r="2"><c r="A2"><v>1</v></c><c r="B2" t="str"><v>甲</v></c><c r="C2"><v>100</v></c></row>
+            <row r="3"><c r="A3"><v>2</v></c><c r="B3" t="str"><v>乙</v></c><c r="C3"><v>200</v></c></row>
+            <row r="4"><c r="A4"><v>3</v></c><c r="B4" t="str"><v>丙</v></c><c r="C4"><v>300</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 1), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Contains(1, analysis.ExcludedColumns);
+        Assert.DoesNotContain(3, analysis.ExcludedColumns);
+    }
+
+    [Fact]
+    public void 金额列隐藏负数区段格式时不得被补零金额逻辑改写()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>金额</v></c></row>
+            <row r="2"><c r="A2" t="str"><v>甲</v></c><c r="B2" s="1"><v>-123456</v></c></row>
+            """);
+        var styles = XDocument.Parse($"""
+            <styleSheet xmlns="{OpenXmlPackageHelper.SpreadsheetNs}">
+              <numFmts count="1"><numFmt numFmtId="167" formatCode="000000;;000000"/></numFmts>
+              <cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="167"/></cellXfs>
+            </styleSheet>
+            """);
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+        Assert.DoesNotContain(2, analysis.ExcludedColumns);
+
+        new NumberFormatRewriter().RewriteWorksheet(worksheet, styles, analysis, new Dictionary<int, double>());
+
+        Assert.Equal("1", (string?)worksheet.Descendants(OpenXmlPackageHelper.SpreadsheetNs + "c")
+            .Single(cell => (string?)cell.Attribute("r") == "B2").Attribute("s"));
+        Assert.Equal("000000;;000000", (string?)styles.Descendants(OpenXmlPackageHelper.SpreadsheetNs + "numFmt")
+            .Single(node => (string?)node.Attribute("numFmtId") == "167").Attribute("formatCode"));
+    }
+
+    [Fact]
+    public void 编制日期元信息行不得压过下方客户代码表头()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>编制日期</v></c><c r="B1" t="str"><v>2025-12-31</v></c></row>
+            <row r="2"><c r="A2" t="str"><v>客户代码</v></c><c r="B2" t="str"><v>名称</v></c><c r="C2" t="str"><v>金额</v></c></row>
+            <row r="3"><c r="A3"><v>1001</v></c><c r="B3" t="str"><v>公开客户</v></c><c r="C3"><v>1000</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((2, 2), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Contains(1, analysis.ExcludedColumns);
+        Assert.DoesNotContain(3, analysis.ExcludedColumns);
+    }
+
+    [Fact]
+    public void 两段表首段独立字段列名行应识别为真实表头()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>日期</v></c><c r="B1" t="str"><v>单位</v></c>
+              <c r="C1" t="str"><v>数量</v></c><c r="D1" t="str"><v>完成值</v></c></row>
+            <row r="2"><c r="A2" t="str"><v>2025-01-01</v></c><c r="B2" t="str"><v>元</v></c>
+              <c r="C2"><v>10</v></c><c r="D2"><v>1000</v></c></row>
+            <row r="3"><c r="A3" t="str"><v>2025-01-02</v></c><c r="B3" t="str"><v>元</v></c>
+              <c r="C3"><v>20</v></c><c r="D3"><v>2000</v></c></row>
+            <row r="5"><c r="A5" t="str"><v>项目</v></c><c r="B5" t="str"><v>金额</v></c></row>
+            <row r="6"><c r="A6" t="str"><v>材料</v></c><c r="B6"><v>500</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 1), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Contains(3, analysis.ExcludedColumns);
+        Assert.DoesNotContain(4, analysis.ExcludedColumns);
+        Assert.Contains(analysis.HeaderBlocks, block => block.StartRow == 5);
+    }
+
     private static XDocument Worksheet(string rows, params string[] mergeReferences)
     {
         var worksheet = XDocument.Parse($"""

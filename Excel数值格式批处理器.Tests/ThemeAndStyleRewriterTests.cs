@@ -349,6 +349,31 @@ public sealed class ThemeAndStyleRewriterTests
         Assert.True(widths[3] >= 14.5, $"十二磅日期列宽不足：{widths.GetValueOrDefault(3)}");
     }
 
+    [Fact]
+    public void 受保护工作簿表前窄列十二磅日期也按显示宽度记录列宽()
+    {
+        var styles = Document("styleSheet", """
+            <numFmts count="1"><numFmt numFmtId="191" formatCode="yyyy-mm-dd"/></numFmts>
+            <fonts count="2"><font><sz val="10"/><name val="宋体"/></font><font><sz val="12"/><name val="宋体"/></font></fonts>
+            <cellXfs count="2"><xf numFmtId="0" fontId="0"/>
+              <xf numFmtId="191" fontId="1" applyNumberFormat="1"/></cellXfs>
+            """);
+        var sheet = Document("worksheet", """
+            <sheetData>
+              <row r="1"><c r="A1" t="str"><v>编制日期</v></c><c r="B1" s="1"><v>45292</v></c></row>
+              <row r="2"><c r="A2" t="str"><v>项目</v></c><c r="B2" t="str"><v>日期</v></c></row>
+              <row r="3"><c r="A3" t="str"><v>甲</v></c></row>
+            </sheetData>
+            """);
+        var analysis = new ColumnAnalysisResult(new SheetBounds(1, 3, 1, 2, false), 2, 2,
+            new HashSet<int>(), new Dictionary<int, string>());
+        var widths = new Dictionary<int, double>();
+
+        new NumberFormatRewriter().RecordPreservedWidths(sheet, styles, analysis, widths);
+
+        Assert.True(widths.GetValueOrDefault(2) >= 14.5, $"表前日期列宽不足：{widths.GetValueOrDefault(2)}");
+    }
+
     private static void AssertFont(XElement font, string name)
     {
         Assert.Equal("Times New Roman", (string?)font.Element(Ns + name)?.Attribute("val"));

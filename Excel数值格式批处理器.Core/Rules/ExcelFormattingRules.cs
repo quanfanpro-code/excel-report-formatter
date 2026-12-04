@@ -28,7 +28,7 @@ public static class ExcelFormattingRules
         "年度", "年份", "月份", "期间", "期数", "天数", "月数", "笔数", "张数",
         "人数", "户数", "套数", "件数", "份数", "数量", "电话", "手机",
         "会计年月", "会计期间", "分摊系数", "系数", "权重", "比例系数",
-        "折旧年限", "使用年限", "摊销年限", "年限"
+        "折旧年限", "使用年限", "摊销年限", "年限", "排名", "名次", "排序", "顺位"
     ];
     // 列名带具体四位年份时表示横向年度对比金额列，只有泛指年份才按年份列排除。
     private static readonly Regex SpecificYearLabel = new(
@@ -279,6 +279,12 @@ public static class ExcelFormattingRules
     /// <summary>列名含具体四位年份（如 2025年度）时表示横向年度对比金额列。</summary>
     public static bool ContainsSpecificYearLabel(string? headerText) =>
         !string.IsNullOrWhiteSpace(headerText) && SpecificYearLabel.IsMatch(headerText);
+
+    /// <summary>
+    /// 具体年份横向列只有在不含明确非金额词（如排名、序号、编码、系数、年限、数量）时才按金额列处理。
+    /// </summary>
+    public static bool IsSpecificYearAmountHeader(string? headerText) =>
+        ContainsSpecificYearLabel(headerText) && !IsNonMonetaryHeaderText(headerText);
 
     /// <summary>列头明确表达金额含义时返回 true，用于压过“最左列递增整数=序号”的启发式。</summary>
     public static bool IsExplicitMonetaryHeaderText(string? headerText)

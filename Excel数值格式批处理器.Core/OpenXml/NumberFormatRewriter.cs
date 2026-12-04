@@ -99,9 +99,11 @@ public sealed class NumberFormatRewriter
                     continue;
                 }
 
+                // 隐藏格式一律原样保留（如负数区段留空的 000000;;000000），绝不进入补零金额改写分支。
                 // 纯补零格式只保护凭证号、编码等非金额列；列头明确是金额/收入金额/余额时仍按金额列排版。
                 var action = decision.Action;
                 if (action == CellFormatAction.Skip && decision.ZeroPadded
+                    && !ExcelFormattingRules.IsHiddenNumberFormat(decision.NumberFormatCode)
                     && IsExplicitMonetaryColumn(columnAnalysis, headerBlock, column))
                 {
                     action = CellFormatAction.Amount;
@@ -312,10 +314,6 @@ public sealed class NumberFormatRewriter
         {
             cancellationToken.ThrowIfCancellationRequested();
             rowIndex = OpenXmlPackageHelper.ResolveRowIndex(row, rowIndex);
-            if (rowIndex <= columnAnalysis.HeaderEndRow)
-            {
-                continue;
-            }
 
             var column = 0;
             foreach (var cell in OpenXmlPackageHelper.EnumerateAllCells(row))

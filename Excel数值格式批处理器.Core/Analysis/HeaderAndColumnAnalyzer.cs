@@ -23,12 +23,21 @@ public sealed class HeaderAndColumnAnalyzer
     private static readonly string[] PreHeaderInfoLabels =
     [
         "编制单位", "编制人", "公司名称", "日期", "截止日期", "报表日期", "币种", "货币单位",
-        "金额单位", "单位", "期间", "制表", "报送日期", "填表人", "审核人", "制表日期"
+        "金额单位", "单位", "期间", "制表", "报送日期", "填表人", "审核人",
+        "制表日期", "编制日期", "填报日期", "报出日期"
     ];
 
     // 行内有这些业务数据列名时，绝不是表前说明行，例如“本币金额：人民币”“主营业务收入”。
     private static readonly string[] PreHeaderBusinessKeywords =
         ["金额", "余额", "单价", "收入", "成本", "费用", "借方", "贷方"];
+
+    // 表前“标签｜具体值”中的具体值只认日期、币种单位和公司名，避免把“日期｜财务资料”这类真实列名当成说明行。
+    private static readonly Regex PreHeaderDateValue = new(
+        @"\A\d{4}\s*[-/.年]\s*\d{1,2}(?:\s*[-/.月]\s*\d{1,2}\s*日?)?\z", RegexOptions.CultureInvariant);
+    private static readonly string[] PreHeaderCurrencyValues =
+        ["元", "万元", "亿元", "人民币", "人民币元", "美元", "港元", "港币", "欧元", "日元"];
+    private static readonly string[] PreHeaderOrganizationSuffixes =
+        ["公司", "单位", "集团", "银行", "事务所", "中心", "学校", "医院", "研究院", "委员会", "局", "厅", "委", "厂", "店", "所"];
 
     public ColumnAnalysisResult Analyze(
         XDocument worksheetDoc, IReadOnlyList<string> sharedStrings, CancellationToken cancellationToken = default) =>
@@ -50,7 +59,7 @@ public sealed class HeaderAndColumnAnalyzer
         var excluded = BuildExcludedColumns(headers);
         var firstHeaderLocksAmounts = headers.TryGetValue(bounds.MinColumn, out var firstHeader)
             && (ExcelFormattingRules.IsExplicitMonetaryHeaderText(firstHeader.Text)
-                || ExcelFormattingRules.ContainsSpecificYearLabel(firstHeader.Text));
+                || ExcelFormattingRules.IsSpecificYearAmountHeader(firstHeader.Text));
         if (!firstHeaderLocksAmounts && HasSerialNumbers(rows, bounds.MinColumn, headerEnd, cancellationToken))
         {
             excluded.Add(bounds.MinColumn);
@@ -338,7 +347,6 @@ public sealed class HeaderAndColumnAnalyzer
             return false;
         }
 
-        var labelCount = 0;
         foreach (var text in texts)
         {
             var separator = text.IndexOfAny(['：', ':']);
@@ -346,7 +354,6 @@ public sealed class HeaderAndColumnAnalyzer
             if (PreHeaderInfoLabels.Contains(label, StringComparer.Ordinal))
             {
                 // “金额单位”“编制单位”本身是元信息标签，不再因其含“金额”等字样被否定。
-                labelCount++;
                 continue;
             }
 
@@ -356,9 +363,66 @@ public sealed class HeaderAndColumnAnalyzer
             }
         }
 
-        // “日期｜2025-12-31｜单位｜元”这类无冒号表前行，标签格数必须不少于数值格数，
-        // 避免把“项目｜2024｜2025”这类真实表头误判为说明行。
-        return labelCount > 0 && labelCount * 2 >= texts.Count;
+        // 必须呈现元信息键值对结构：冒号键值，或“元信息标签格 + 紧邻非表头具体值格”。
+        // 整行只是“日期｜单位｜数量｜完成值”这类互相独立的真实列名时，绝不判为表前说明行。
+        var ordered = cells.OrderBy(cell => cell.Column).ToList();
+        for (var index = 0; index < ordered.Count; index++)
+        {
+            var cell = ordered[index];
+            if (cell.Text is null)
+            {
+                continue;
+            }
+
+            var text = cell.Text.Trim();
+            if (text.Length == 0)
+            {
+                continue;
+            }
+
+            var separator = text.IndexOfAny(['：', ':']);
+            if (separator >= 0
+                && PreHeaderInfoLabels.Contains(text[..separator].Trim(), StringComparer.Ordinal))
+            {
+                return true;
+            }
+
+            if (!PreHeaderInfoLabels.Contains(text, StringComparer.Ordinal) || index + 1 >= ordered.Count)
+            {
+                continue;
+            }
+
+            var value = ordered[index + 1];
+            if (value.Column == cell.LastColumn + 1 && IsConcretePreHeaderValue(value))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsConcretePreHeaderValue(SheetCell cell)
+    {
+        if (cell.Number is not null)
+        {
+            // 数字具体值（如日期序列）算具体值；孤立的四位年份仍是表头列名。
+            return !IsHeaderYear(cell);
+        }
+
+        if (cell.Text is null)
+        {
+            return false;
+        }
+
+        var text = cell.Text.Trim();
+        return text.Length > 0
+            && text.IndexOfAny(['：', ':']) < 0
+            && !PreHeaderInfoLabels.Contains(text, StringComparer.Ordinal)
+            && !StrongHeaderLabels.Contains(text)
+            && (PreHeaderCurrencyValues.Contains(text, StringComparer.Ordinal)
+                || PreHeaderDateValue.IsMatch(text)
+                || PreHeaderOrganizationSuffixes.Any(suffix => text.EndsWith(suffix, StringComparison.Ordinal)));
     }
 
     private static bool HasLaterStrongHeaderRow(SortedDictionary<int, List<SheetCell>> rows, int startRow, int endRow,

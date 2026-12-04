@@ -1675,6 +1675,183 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
     }
 
     [Fact]
+    public void 金额列隐藏负数区段时补零格式仍原样保留()
+    {
+        var source = MakeWorkbook(fileName: "hidden_section_amount.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            var styles = Read(archive, Styles);
+            styles.Root!.AddFirst(new XElement(Ns + "numFmts",
+                new XElement(Ns + "numFmt", new XAttribute("numFmtId", 167), new XAttribute("formatCode", "000000;;000000"))));
+            var xfs = styles.Root.Element(Ns + "cellXfs")!;
+            var hiddenStyle = xfs.Elements().Count();
+            xfs.Add(new XElement(Ns + "xf", new XAttribute("numFmtId", 167), new XAttribute("fontId", 0),
+                new XAttribute("fillId", 0), new XAttribute("borderId", 0), new XAttribute("applyNumberFormat", 1)));
+            xfs.SetAttributeValue("count", xfs.Elements().Count());
+            Write(archive, Styles, styles);
+            Write(archive, NarrowSheet, Document("worksheet", $"""
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>金额</v></c></row>
+                  <row r="2"><c r="A2" t="str"><v>甲</v></c><c r="B2" s="{hiddenStyle}"><v>-123456</v></c></row>
+                </sheetData>
+                """));
+        }
+
+        var output = Path.Combine(directory, "hidden_section_amount_out.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
+
+        using var zip = ZipFile.OpenRead(output);
+        var sheet = Read(zip, NarrowSheet);
+        var stylesOut = Read(zip, Styles);
+        Assert.Equal("167", CellFormat(sheet, stylesOut, "B2").Format);
+        Assert.Equal("000000;;000000", Attr(Assert.Single(stylesOut.Descendants(Ns + "numFmt"),
+            node => Attr(node, "numFmtId") == "167"), "formatCode"));
+        Assert.Equal("-123456", Cell(sheet, "B2").Element(Ns + "v")!.Value);
+        new WorkbookIntegrityValidator().Validate(source, output);
+    }
+
+    [Fact]
+    public void 编制日期元信息行下方客户代码保持整数()
+    {
+        var source = MakeWorkbook(fileName: "preheader_compile_date.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            Write(archive, NarrowSheet, Document("worksheet", """
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>编制日期</v></c><c r="B1" t="str"><v>2025-12-31</v></c></row>
+                  <row r="2"><c r="A2" t="str"><v>客户代码</v></c><c r="B2" t="str"><v>名称</v></c><c r="C2" t="str"><v>金额</v></c></row>
+                  <row r="3"><c r="A3"><v>1001</v></c><c r="B3" t="str"><v>公开客户</v></c><c r="C3"><v>1000</v></c></row>
+                </sheetData>
+                """));
+        }
+
+        var output = Path.Combine(directory, "preheader_compile_date_out.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
+
+        using var zip = ZipFile.OpenRead(output);
+        var sheet = Read(zip, NarrowSheet);
+        var stylesOut = Read(zip, Styles);
+        var amountId = Attr(Assert.Single(stylesOut.Descendants(Ns + "numFmt"),
+            node => Attr(node, "formatCode") == "#,##0.00;-#,##0.00"), "numFmtId");
+        Assert.Equal("0", CellFormat(sheet, stylesOut, "A3").Format);
+        Assert.Equal((amountId, "right"), CellFormat(sheet, stylesOut, "C3"));
+        new WorkbookIntegrityValidator().Validate(source, output);
+    }
+
+    [Fact]
+    public void 两段表首段独立字段列名表头下方金额正常排版()
+    {
+        var source = MakeWorkbook(fileName: "two_segment_header.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            Write(archive, NarrowSheet, Document("worksheet", """
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>日期</v></c><c r="B1" t="str"><v>单位</v></c>
+                    <c r="C1" t="str"><v>数量</v></c><c r="D1" t="str"><v>完成值</v></c></row>
+                  <row r="2"><c r="A2" t="str"><v>2025-01-01</v></c><c r="B2" t="str"><v>元</v></c>
+                    <c r="C2"><v>10</v></c><c r="D2"><v>1000</v></c></row>
+                  <row r="3"><c r="A3" t="str"><v>2025-01-02</v></c><c r="B3" t="str"><v>元</v></c>
+                    <c r="C3"><v>20</v></c><c r="D3"><v>2000</v></c></row>
+                  <row r="5"><c r="A5" t="str"><v>项目</v></c><c r="B5" t="str"><v>金额</v></c></row>
+                  <row r="6"><c r="A6" t="str"><v>材料</v></c><c r="B6"><v>500</v></c></row>
+                </sheetData>
+                """));
+        }
+
+        var output = Path.Combine(directory, "two_segment_header_out.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
+
+        using var zip = ZipFile.OpenRead(output);
+        var sheet = Read(zip, NarrowSheet);
+        var stylesOut = Read(zip, Styles);
+        var amountId = Attr(Assert.Single(stylesOut.Descendants(Ns + "numFmt"),
+            node => Attr(node, "formatCode") == "#,##0.00;-#,##0.00"), "numFmtId");
+        Assert.Equal("0", CellFormat(sheet, stylesOut, "C2").Format);
+        Assert.Equal((amountId, "right"), CellFormat(sheet, stylesOut, "D2"));
+        Assert.Equal((amountId, "right"), CellFormat(sheet, stylesOut, "D3"));
+        Assert.Equal((amountId, "right"), CellFormat(sheet, stylesOut, "B6"));
+        new WorkbookIntegrityValidator().Validate(source, output);
+    }
+
+    [Fact]
+    public void 首列具体年度排名保持整数而金额列正常排版()
+    {
+        var source = MakeWorkbook(fileName: "year_rank.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            Write(archive, NarrowSheet, Document("worksheet", """
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>2025年排名</v></c><c r="B1" t="str"><v>项目</v></c><c r="C1" t="str"><v>金额</v></c></row>
+                  <row r="2"><c r="A2"><v>1</v></c><c r="B2" t="str"><v>甲</v></c><c r="C2"><v>100</v></c></row>
+                  <row r="3"><c r="A3"><v>2</v></c><c r="B3" t="str"><v>乙</v></c><c r="C3"><v>200</v></c></row>
+                  <row r="4"><c r="A4"><v>3</v></c><c r="B4" t="str"><v>丙</v></c><c r="C4"><v>300</v></c></row>
+                </sheetData>
+                """));
+        }
+
+        var output = Path.Combine(directory, "year_rank_out.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
+
+        using var zip = ZipFile.OpenRead(output);
+        var sheet = Read(zip, NarrowSheet);
+        var stylesOut = Read(zip, Styles);
+        var amountId = Attr(Assert.Single(stylesOut.Descendants(Ns + "numFmt"),
+            node => Attr(node, "formatCode") == "#,##0.00;-#,##0.00"), "numFmtId");
+        Assert.All(new[] { "A2", "A3", "A4" }, address => Assert.Equal("0", CellFormat(sheet, stylesOut, address).Format));
+        Assert.All(new[] { "C2", "C3", "C4" }, address => Assert.Equal((amountId, "right"), CellFormat(sheet, stylesOut, address)));
+        new WorkbookIntegrityValidator().Validate(source, output);
+    }
+
+    [Fact]
+    public void 受保护工作簿表前窄列十二磅日期拓宽防井号()
+    {
+        var source = MakeWorkbook(fileName: "precision_preheader_date.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            var book = Read(archive, Workbook);
+            book.Root!.Element(Ns + "calcPr")!.SetAttributeValue("fullPrecision", "0");
+            Write(archive, Workbook, book);
+
+            var styles = Read(archive, Styles);
+            var fonts = styles.Root!.Element(Ns + "fonts")!;
+            fonts.Add(new XElement(Ns + "font",
+                new XElement(Ns + "sz", new XAttribute("val", 12)),
+                new XElement(Ns + "name", new XAttribute("val", "宋体"))));
+            fonts.SetAttributeValue("count", fonts.Elements().Count());
+            var fontIndex = fonts.Elements().Count() - 1;
+            var xfs = styles.Root.Element(Ns + "cellXfs")!;
+            var dateStyle = xfs.Elements().Count();
+            xfs.Add(new XElement(Ns + "xf", new XAttribute("numFmtId", 14), new XAttribute("fontId", fontIndex),
+                new XAttribute("fillId", 0), new XAttribute("borderId", 0),
+                new XAttribute("applyNumberFormat", 1), new XAttribute("applyFont", 1)));
+            xfs.SetAttributeValue("count", xfs.Elements().Count());
+            Write(archive, Styles, styles);
+            Write(archive, NarrowSheet, Document("worksheet", $"""
+                <cols><col min="2" max="2" width="8" customWidth="1"/></cols>
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>编制日期</v></c><c r="B1" s="{dateStyle}"><v>45292</v></c></row>
+                  <row r="2"><c r="A2" t="str"><v>项目</v></c><c r="B2" t="str"><v>日期</v></c></row>
+                  <row r="3"><c r="A3" t="str"><v>甲</v></c></row>
+                </sheetData>
+                """));
+        }
+
+        var output = Path.Combine(directory, "precision_preheader_date_out.xlsx");
+        var result = new ExcelWorkbookFormatter().FormatFile(source, output, FullMode);
+
+        Assert.Equal(0, result.FormattedCellCount);
+        Assert.Contains("以显示精度为准", Assert.Single(result.Warnings));
+        using var zip = ZipFile.OpenRead(output);
+        var narrow = Read(zip, NarrowSheet);
+        var stylesOut = Read(zip, Styles);
+        Assert.Equal("14", CellFormat(narrow, stylesOut, "B1").Format);
+        var column = Assert.Single(narrow.Root!.Element(Ns + "cols")!.Elements(Ns + "col"),
+            node => (int)node.Attribute("min")! <= 2 && (int)node.Attribute("max")! >= 2);
+        Assert.True((double)column.Attribute("width")! >= 14.5, $"表前日期列宽不足：{column.Attribute("width")}");
+        new WorkbookIntegrityValidator().Validate(source, output);
+    }
+
+    [Fact]
     public void 首列直接以具体年度开头时一二三仍按金额排版()
     {
         var source = MakeWorkbook(fileName: "year_first.xlsx");
