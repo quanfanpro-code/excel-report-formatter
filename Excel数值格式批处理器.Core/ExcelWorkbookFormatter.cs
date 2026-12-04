@@ -207,10 +207,18 @@ public sealed class ExcelWorkbookFormatter
         var layoutRewriter = new PrintLayoutRewriter();
         var formatNumbers = ExcelFormattingRules.IncludesNumberFormat(modes);
         var precisionAsDisplayed = OpenXmlPackageHelper.IsPrecisionAsDisplayed(workbook.Root!);
+        var containsFormatDependentFormula = sheets.Any(part =>
+            OpenXmlPackageHelper.ContainsFormatDependentFormula(OpenXmlPackageHelper.LoadXmlEntry(archive, part.EntryPath).Root!));
+        var preserveNumberFormats = formatNumbers && (precisionAsDisplayed || containsFormatDependentFormula);
         var warnings = new List<string>();
         if (formatNumbers && precisionAsDisplayed)
         {
             warnings.Add("该工作簿启用了“以显示精度为准”，已保留原数字格式以防改变公式计算结果。");
+        }
+
+        if (formatNumbers && containsFormatDependentFormula)
+        {
+            warnings.Add("检测到工作簿包含依赖显示格式的公式，已保留原数字格式以防改变计算结果。");
         }
 
         var formatted = 0;
@@ -230,7 +238,7 @@ public sealed class ExcelWorkbookFormatter
 
             EnsureWorkbookView(workbook.Root!, part.LocalSheetIndex);
             var columns = columnAnalyzer.Analyze(worksheet, sharedStrings, cancellationToken);
-            if (formatNumbers && !precisionAsDisplayed)
+            if (formatNumbers && !preserveNumberFormats)
             {
                 var requiredWidths = new Dictionary<int, double>();
                 formatted += numberRewriter.RewriteWorksheet(worksheet, styles, columns, requiredWidths, cancellationToken);
@@ -241,7 +249,8 @@ public sealed class ExcelWorkbookFormatter
                 StylesheetRewriter.RewriteRichText(worksheet.Root!.Descendants(Ns + "is"), cancellationToken);
             }
 
-            var existingPrintAreas = PrintLayoutRewriter.TryReadExistingPrintAreas(workbook, part.LocalSheetIndex);
+            var existingPrintAreas = PrintLayoutRewriter.TryReadExistingPrintAreas(
+                workbook, part.LocalSheetIndex, columns.Bounds);
             var layout = layoutAnalyzer.Analyze(part.Name, worksheet, sharedStrings, columns, existingPrintAreas, cancellationToken);
             layoutRewriter.RewriteWorksheet(worksheet, layout, cancellationToken);
             layoutRewriter.EnsureDefinedNames(workbook, part.LocalSheetIndex, layout);

@@ -62,9 +62,7 @@ public sealed class NumberFormatRewriter
         foreach (var row in OpenXmlPackageHelper.EnumerateAllRows(worksheetDoc.Root!))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var firstAddress = (string?)row.Element(Ns + "c")?.Attribute("r");
-            rowIndex = (int?)row.Attribute("r") ?? (firstAddress is null
-                ? rowIndex + 1 : OpenXmlPackageHelper.ParseCellReference(firstAddress).Row);
+            rowIndex = OpenXmlPackageHelper.ResolveRowIndex(row, rowIndex);
             var headerBlock = columnAnalysis.FindHeaderBlock(rowIndex);
             var isSubHeaderRow = headerBlock is { } block && rowIndex >= block.StartRow && rowIndex <= block.EndRow;
             var excludedColumns = headerBlock?.ExcludedColumns ?? columnAnalysis.ExcludedColumns;
@@ -73,8 +71,7 @@ public sealed class NumberFormatRewriter
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 StylesheetRewriter.RewriteRichText(cell.Elements(Ns + "is"), cancellationToken);
-                column = (string?)cell.Attribute("r") is { } address
-                    ? OpenXmlPackageHelper.ParseCellReference(address).Column : column + 1;
+                column = OpenXmlPackageHelper.ResolveColumnIndex(cell, column);
                 if (isSubHeaderRow || rowIndex <= columnAnalysis.HeaderEndRow
                     || excludedColumns.Contains(column) || !IsNumeric(cell))
                 {
@@ -95,17 +92,20 @@ public sealed class NumberFormatRewriter
                     action = ExcelFormattingRules.IsBuiltInDateFormatId(numFmt) || numFmt is (>= 27 and <= 36 or >= 50 and <= 54)
                         || ExcelFormattingRules.IsDateNumberFormat(code)
                         ? CellFormatAction.Skip
-                        : ExcelFormattingRules.HasLiteralPercentSign(code) || ExcelFormattingRules.HasUnitScalingCommas(code)
-                            ? CellFormatAction.PreserveAlign
-                            : ExcelFormattingRules.IsBuiltInPercentageFormatId(numFmt) || ExcelFormattingRules.IsPercentageNumberFormat(code)
-                                ? CellFormatAction.Percentage
-                                : CellFormatAction.Amount;
+                        : ExcelFormattingRules.IsHiddenNumberFormat(code)
+                            ? CellFormatAction.Skip
+                            : ExcelFormattingRules.HasLiteralPercentSign(code) || ExcelFormattingRules.HasUnitScalingCommas(code)
+                                ? CellFormatAction.PreserveAlign
+                                : ExcelFormattingRules.IsBuiltInPercentageFormatId(numFmt) || ExcelFormattingRules.IsPercentageNumberFormat(code)
+                                    ? CellFormatAction.Percentage
+                                    : CellFormatAction.Amount;
                     formatActions.Add(index, action);
                 }
 
                 if (action is CellFormatAction.Amount or CellFormatAction.Percentage)
                 {
-                    RecordRequiredWidth(requiredColumnWidths, column, cell, action == CellFormatAction.Percentage);
+                    RecordRequiredWidth(requiredColumnWidths, column, cell, action == CellFormatAction.Percentage,
+                        stylesByIndex[index], parentStyles, styles);
                 }
 
                 if (!mappedStyles.TryGetValue(index, out var targetIndex))
@@ -265,21 +265,65 @@ public sealed class NumberFormatRewriter
     }
 
     private static void RecordRequiredWidth(IDictionary<int, double>? requiredColumnWidths, int column,
-        XElement cell, bool percentage)
+        XElement cell, bool percentage, XElement style, XElement[] parentStyles, XElement stylesRoot)
     {
-        if (requiredColumnWidths is null
-            || !double.TryParse((string?)cell.Element(Ns + "v"), NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
-            || !double.IsFinite(value))
+        if (requiredColumnWidths is null)
         {
             return;
         }
 
-        var text = percentage
-            ? (value * 100).ToString("0.00", CultureInfo.InvariantCulture) + "%"
-            : value.ToString("#,##0.00;-#,##0.00", CultureInfo.InvariantCulture);
-        // 新罗马 10 号数字比默认字体略窄，按 0.95 折算并预留 2.5 个字符安全余量。
-        var width = Math.Clamp(text.Length * 0.95 + 2.5, 9, 60);
+        double width;
+        if (double.TryParse((string?)cell.Element(Ns + "v"), NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+            && double.IsFinite(value))
+        {
+            var text = percentage
+                ? (value * 100).ToString("0.00", CultureInfo.InvariantCulture) + "%"
+                : value.ToString("#,##0.00;-#,##0.00", CultureInfo.InvariantCulture);
+            // 新罗马 10 号数字比默认字体略窄，按 0.95 折算并预留 2.5 个字符安全余量；
+            // 同时计入缩进和大字号缩放，避免 24 号等大字金额仍显示为井号。
+            width = Math.Clamp((text.Length * 0.95 + 2.5 + ReadIndent(style, parentStyles))
+                * ReadFontScale(style, parentStyles, stylesRoot), 9, 60);
+        }
+        else if (cell.Element(Ns + "f") is not null)
+        {
+            // 公式尚无缓存值时无法按实际结果估算，按足以容纳常见九到十一位千分位金额的保守宽度预留。
+            var baseWidth = percentage ? 10d : 16.5d;
+            width = Math.Clamp((baseWidth + ReadIndent(style, parentStyles)) * ReadFontScale(style, parentStyles, stylesRoot), 9, 60);
+        }
+        else
+        {
+            return;
+        }
+
         requiredColumnWidths[column] = Math.Max(requiredColumnWidths.TryGetValue(column, out var existing) ? existing : 0, width);
+    }
+
+    private static double ReadIndent(XElement style, XElement[] parents)
+    {
+        var alignment = style.Element(Ns + "alignment");
+        if ((alignment is null || (bool?)style.Attribute("applyAlignment") == false)
+            && (int?)style.Attribute("xfId") is { } parent && parent >= 0 && parent < parents.Length
+            && parents[parent].Element(Ns + "alignment") is { } inherited)
+        {
+            alignment = inherited;
+        }
+
+        return (double?)alignment?.Attribute("indent") ?? 0;
+    }
+
+    private static double ReadFontScale(XElement style, XElement[] parents, XElement stylesRoot)
+    {
+        var fontId = (int?)style.Attribute("fontId");
+        if (((fontId is null || (bool?)style.Attribute("applyFont") == false)
+                && (int?)style.Attribute("xfId") is { } parent && parent >= 0 && parent < parents.Length)
+            && (int?)parents[parent].Attribute("fontId") is { } inherited)
+        {
+            fontId = inherited;
+        }
+
+        var font = stylesRoot.Element(Ns + "fonts")?.Elements(Ns + "font").ElementAtOrDefault(fontId ?? 0);
+        var size = (double?)font?.Element(Ns + "sz")?.Attribute("val") ?? 11;
+        return Math.Clamp(size / 11d, 0.85d, 2d);
     }
 
     private static bool IsNumeric(XElement cell) =>

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO.Compression;
+using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 
@@ -9,6 +10,9 @@ public sealed class WorkbookIntegrityValidator
 {
     private static readonly XNamespace Ns = OpenXmlPackageHelper.SpreadsheetNs;
     private static readonly XNamespace McNs = OpenXmlPackageHelper.MarkupCompatibilityNs;
+    private static readonly Regex NumberFormatColorToken = new(
+        """\[(?:black|blue|cyan|green|magenta|red|white|yellow|color\d{1,2}|黑色|蓝色|青色|绿色|洋红色?|红色|白色|黄色|颜色\d{1,2})\]""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     public const int MaxExcelCellFormats = 65_490;
     private static readonly HashSet<XName> SingletonWorksheetElements =
     [
@@ -39,6 +43,12 @@ public sealed class WorkbookIntegrityValidator
             ValidateTableDxfReferences(output, dxfCount);
             var precisionAsDisplayed = OpenXmlPackageHelper.IsPrecisionAsDisplayed(outputBook)
                 || OpenXmlPackageHelper.IsPrecisionAsDisplayed(sourceBook);
+            var containsFormatDependentFormula = sourceSheets.Any(sheet =>
+                OpenXmlPackageHelper.ContainsFormatDependentFormula(ReadRoot(source, sheet.EntryPath, Ns + "worksheet")));
+            var preserveNumberFormats = precisionAsDisplayed || containsFormatDependentFormula;
+            var preserveReason = precisionAsDisplayed && containsFormatDependentFormula
+                ? "以显示精度为准或依赖显示格式的公式"
+                : containsFormatDependentFormula ? "依赖显示格式的公式" : "以显示精度为准";
             foreach (var sheet in sourceSheets)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -53,9 +63,9 @@ public sealed class WorkbookIntegrityValidator
 
                 CompareCells(sheet.Name, ReadCells(sourceSheet, sourceStrings, null, cancellationToken),
                     ReadCells(outputSheet, outputStrings, styleCount, cancellationToken));
-                if (precisionAsDisplayed)
+                if (preserveNumberFormats)
                 {
-                    ValidatePrecisionPreserved(sheet.Name, sourceSheet, sourceStyles, outputSheet, outputStyles!);
+                    ValidatePrecisionPreserved(sheet.Name, sourceSheet, sourceStyles, outputSheet, outputStyles!, preserveReason);
                 }
             }
         }
@@ -329,20 +339,23 @@ public sealed class WorkbookIntegrityValidator
 
     private static void ValidateStyleReferences(string sheetName, XElement sheet, int cellStyleCount, int dxfCount)
     {
-        foreach (var cell in sheet.Descendants(Ns + "c"))
+        var rowIndex = 0;
+        foreach (var row in OpenXmlPackageHelper.EnumerateAllRows(sheet))
         {
-            CheckStyleIndex(cell, "s", cellStyleCount,
-                $"工作表“{sheetName}”的单元格 {OpenXmlPackageHelper.IndexToColumnName(CellColumn(cell))}{CellRow(cell)} 样式索引");
-        }
-
-        foreach (var row in sheet.Descendants(Ns + "row"))
-        {
-            CheckStyleIndex(row, "s", cellStyleCount, $"工作表“{sheetName}”的行样式索引");
+            rowIndex = OpenXmlPackageHelper.ResolveRowIndex(row, rowIndex);
+            CheckIndex(row, "s", cellStyleCount, $"工作表“{sheetName}”的行样式索引");
+            var column = 0;
+            foreach (var cell in OpenXmlPackageHelper.EnumerateAllCells(row))
+            {
+                column = OpenXmlPackageHelper.ResolveColumnIndex(cell, column);
+                CheckIndex(cell, "s", cellStyleCount,
+                    $"工作表“{sheetName}”的单元格 {OpenXmlPackageHelper.IndexToColumnName(column)}{rowIndex} 样式索引");
+            }
         }
 
         foreach (var col in sheet.Descendants(Ns + "col"))
         {
-            CheckStyleIndex(col, "style", cellStyleCount, $"工作表“{sheetName}”的列样式索引");
+            CheckIndex(col, "style", cellStyleCount, $"工作表“{sheetName}”的列样式索引");
         }
 
         foreach (var rule in sheet.Descendants(Ns + "cfRule"))
@@ -374,14 +387,8 @@ public sealed class WorkbookIntegrityValidator
         }
     }
 
-    private static int CellColumn(XElement cell) =>
-        (string?)cell.Attribute("r") is { } address ? OpenXmlPackageHelper.ParseCellReference(address).Column : 0;
-
-    private static int CellRow(XElement cell) =>
-        (string?)cell.Attribute("r") is { } address ? OpenXmlPackageHelper.ParseCellReference(address).Row : 0;
-
     private static void ValidatePrecisionPreserved(string sheetName, XElement sourceSheet, XElement? sourceStyles,
-        XElement outputSheet, XElement outputStyles)
+        XElement outputSheet, XElement outputStyles, string reason)
     {
         var sourceFormats = ReadNumericNumberFormats(sourceSheet, sourceStyles);
         var outputFormats = ReadNumericNumberFormats(outputSheet, outputStyles);
@@ -390,7 +397,7 @@ public sealed class WorkbookIntegrityValidator
             if (outputFormats.TryGetValue(cell, out var outputFormat) && !string.Equals(sourceFormat, outputFormat, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException(
-                    $"启用“以显示精度为准”的工作簿在工作表“{sheetName}”的 "
+                    $"工作簿{reason}，在工作表“{sheetName}”的 "
                     + $"{OpenXmlPackageHelper.IndexToColumnName(cell.Column)}{cell.Row} 改变了数字格式，可能影响公式重算结果。");
             }
         }
@@ -402,14 +409,11 @@ public sealed class WorkbookIntegrityValidator
         var rowIndex = 0;
         foreach (var row in OpenXmlPackageHelper.EnumerateAllRows(sheet))
         {
-            var firstAddress = (string?)row.Element(Ns + "c")?.Attribute("r");
-            rowIndex = (int?)row.Attribute("r") ?? (firstAddress is null
-                ? rowIndex + 1 : OpenXmlPackageHelper.ParseCellReference(firstAddress).Row);
+            rowIndex = OpenXmlPackageHelper.ResolveRowIndex(row, rowIndex);
             var column = 0;
             foreach (var cell in OpenXmlPackageHelper.EnumerateAllCells(row))
             {
-                column = (string?)cell.Attribute("r") is { } address
-                    ? OpenXmlPackageHelper.ParseCellReference(address).Column : column + 1;
+                column = OpenXmlPackageHelper.ResolveColumnIndex(cell, column);
                 if (!IsNumeric(cell))
                 {
                     continue;
@@ -458,7 +462,9 @@ public sealed class WorkbookIntegrityValidator
         var id = numFmtId ?? 0;
         var code = styles.Element(Ns + "numFmts")?.Elements(Ns + "numFmt")
             .LastOrDefault(format => (int?)format.Attribute("numFmtId") == id)?.Attribute("formatCode")?.Value;
-        return code is null ? "#" + id.ToString(CultureInfo.InvariantCulture) : "code:" + code;
+        // 颜色标记只影响显示颜色，不影响计算；比对时统一剔除，避免红色日期去色被误判为格式改变。
+        return code is null ? "#" + id.ToString(CultureInfo.InvariantCulture)
+            : "code:" + NumberFormatColorToken.Replace(code, "");
     }
 
     private static IEnumerable<CellSignature> ReadCells(XElement sheet, IReadOnlyList<string> sharedStrings,
@@ -468,21 +474,12 @@ public sealed class WorkbookIntegrityValidator
         foreach (var row in OpenXmlPackageHelper.EnumerateAllRows(sheet))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var firstAddress = (string?)row.Element(Ns + "c")?.Attribute("r");
-            rowIndex = (int?)row.Attribute("r") ?? (firstAddress is null
-                ? rowIndex + 1 : OpenXmlPackageHelper.ParseCellReference(firstAddress).Row);
+            rowIndex = OpenXmlPackageHelper.ResolveRowIndex(row, rowIndex);
             var column = 0;
             foreach (var cell in OpenXmlPackageHelper.EnumerateAllCells(row))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if ((string?)cell.Attribute("r") is { } address)
-                {
-                    (rowIndex, column) = OpenXmlPackageHelper.ParseCellReference(address);
-                }
-                else
-                {
-                    column++;
-                }
+                column = OpenXmlPackageHelper.ResolveColumnIndex(cell, column);
 
                 if (styleCount is { } count && (int?)cell.Attribute("s") is { } index && (index < 0 || index >= count))
                 {
@@ -521,14 +518,6 @@ public sealed class WorkbookIntegrityValidator
     }
 
     private static void CheckIndex(XElement element, string attribute, int count, string description)
-    {
-        if ((int?)element.Attribute(attribute) is { } index && (index < 0 || index >= count))
-        {
-            throw new InvalidOperationException($"成品{description} {attribute}={index} 超出表中 {count} 项的范围。");
-        }
-    }
-
-    private static void CheckStyleIndex(XElement element, string attribute, int count, string description)
     {
         if ((int?)element.Attribute(attribute) is { } index && (index < 0 || index >= count))
         {

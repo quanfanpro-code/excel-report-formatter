@@ -62,10 +62,62 @@ public sealed class A4PageLayoutAnalyzer
         var start = OpenXmlPackageHelper.IndexToColumnName(bounds.MinColumn);
         var end = OpenXmlPackageHelper.IndexToColumnName(bounds.MaxColumn);
         var prefix = OpenXmlPackageHelper.FormatSheetPrefix(sheetName);
+        var (headerStartRow, headerEndRow) = ResolvePrintTitleRows(
+            worksheetDoc, sharedStrings, columnAnalysis, existingPrintAreas, activeAreas, cancellationToken);
         return new A4PagePlan(portrait ? PageOrientation.Portrait : PageOrientation.Landscape, 1, fitHeight,
             maxAreaWidthPoints, totalHeightPoints, portraitRatio,
             FormattableString.Invariant($"{prefix}!${start}${bounds.MinRow}:${end}${bounds.MaxRow}"),
-            columnAnalysis.HeaderEndRow > 0 ? FormattableString.Invariant($"{prefix}!$1:${columnAnalysis.HeaderEndRow}") : null);
+            BuildPrintTitlesFormula(prefix, headerStartRow, headerEndRow, existingPrintAreas, activeAreas));
+    }
+
+    /// <summary>已有打印区时，只从打印区首行重新识别表头，避免打印区外备注干扰。</summary>
+    private static (int Start, int End) ResolvePrintTitleRows(XDocument worksheetDoc, IReadOnlyList<string> sharedStrings,
+        ColumnAnalysisResult columnAnalysis, IReadOnlyList<SheetBounds>? existingPrintAreas,
+        IReadOnlyList<SheetBounds> activeAreas, CancellationToken cancellationToken)
+    {
+        var start = columnAnalysis.HeaderStartRow;
+        var end = columnAnalysis.HeaderEndRow;
+        if (existingPrintAreas is not { Count: > 0 } || activeAreas.Count != 1)
+        {
+            return (start, end);
+        }
+
+        var area = activeAreas[0];
+        if (start >= area.MinRow && end <= area.MaxRow && start > 0)
+        {
+            return (start, end);
+        }
+
+        var rescanned = new HeaderAndColumnAnalyzer().Analyze(worksheetDoc, sharedStrings, area.MinRow, cancellationToken);
+        return (rescanned.HeaderStartRow, rescanned.HeaderEndRow);
+    }
+
+    /// <summary>
+    /// 已有打印区时，重复表头必须限定在打印区的行范围之内，避免把打印区外的内部备注带进 PDF。
+    /// 无法安全确定或存在多段不连续区域时返回空，保留原有重复设置不强加。
+    /// </summary>
+    private static string? BuildPrintTitlesFormula(string prefix, int headerStartRow, int headerEndRow,
+        IReadOnlyList<SheetBounds>? existingPrintAreas, IReadOnlyList<SheetBounds> activeAreas)
+    {
+        if (headerStartRow <= 0 || headerEndRow <= 0)
+        {
+            return null;
+        }
+
+        if (existingPrintAreas is not { Count: > 0 })
+        {
+            return FormattableString.Invariant($"{prefix}!$1:${headerEndRow}");
+        }
+
+        if (activeAreas.Count != 1)
+        {
+            return null;
+        }
+
+        var area = activeAreas[0];
+        return headerStartRow >= area.MinRow && headerEndRow <= area.MaxRow
+            ? FormattableString.Invariant($"{prefix}!${headerStartRow}:${headerEndRow}")
+            : null;
     }
 
     private static (double WidthPoints, double HeightPoints) MeasureArea(
@@ -79,9 +131,7 @@ public sealed class A4PageLayoutAnalyzer
         foreach (var row in OpenXmlPackageHelper.EnumerateAnalysisRows(sheet))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var firstAddress = (string?)row.Element(Ns + "c")?.Attribute("r");
-            rowIndex = (int?)row.Attribute("r") ?? (firstAddress is null
-                ? rowIndex + 1 : OpenXmlPackageHelper.ParseCellReference(firstAddress).Row);
+            rowIndex = OpenXmlPackageHelper.ResolveRowIndex(row, rowIndex);
             if (rowIndex < bounds.MinRow || rowIndex > bounds.MaxRow)
             {
                 continue;
@@ -92,8 +142,7 @@ public sealed class A4PageLayoutAnalyzer
             foreach (var cell in OpenXmlPackageHelper.EnumerateAnalysisCells(row))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                column = (string?)cell.Attribute("r") is { } address
-                    ? OpenXmlPackageHelper.ParseCellReference(address).Column : column + 1;
+                column = OpenXmlPackageHelper.ResolveColumnIndex(cell, column);
                 if (column >= bounds.MinColumn && column <= bounds.MaxColumn && explicitWidths[column] is null)
                 {
                     var text = ReadDisplayText(cell, sharedStrings);

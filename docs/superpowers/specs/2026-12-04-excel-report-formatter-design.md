@@ -94,10 +94,10 @@ Excel数值格式批处理器.App/
         - `pageSetup`：`paperSize="9"`（A4）、`orientation="portrait"|"landscape"`、`fitToWidth="1"`、`fitToHeight="0"|"1"`，移除冲突的 `scale` 属性；
         - `headerFooter`：若已有 `<oddFooter>` 且非空则保留；为空则写入 `<oddFooter>&amp;C&amp;"Times New Roman,常规"&amp;9第 &amp;P 页，共 &amp;N 页</oddFooter>`；
         - 移除与一页宽冲突的 `<colBreaks>`（手动竖向分页符）；
-        - 在 `xl/workbook.xml` 的 `<definedNames>` 中，若该工作表尚未定义 `_xlnm.Print_Area` 则写入有效打印区域；若尚未定义 `_xlnm.Print_Titles` 且识别出表头行，则写入 `$1:$<headerEndRow>`（从第 1 行到表头末行，确保每页续打都带完整大标题与表头）。
+        - 在 `xl/workbook.xml` 的 `<definedNames>` 中，若该工作表尚未定义 `_xlnm.Print_Area` 则写入有效打印区域；若尚未定义 `_xlnm.Print_Titles` 且识别出表头行，则写入重复标题：无已有打印区时从第 1 行写到表头末行；已有打印区时只从打印区首行起识别并写入区内表头行，无法安全判定时保留原设置；已有重复列时补入重复行。
    - **步骤 D（回写 `styles.xml` 与 `workbook.xml`）**：更新 `<fonts count>`、`<fills count>`、`<borders count>`、`<numFmts count>`、`<cellXfs count>`。
 4. **完整性门禁校验**：调用 `WorkbookIntegrityValidator` 对比源工作簿与临时成品，确认工作表清单、顺序、全部公式文本、非空单元格值签名完全一致，且 `styles.xml`/`workbook.xml`/各工作表 XML 均可正常解析、样式索引全部未越界。
-5. **原子替换落盘**：校验通过后将临时文件移动覆盖目标输出文件；任意步骤异常或取消时自动删除临时文件，绝不留下残缺文件。
+5. **原子替换落盘**：校验通过后将临时文件落盘；不覆盖已有成品，遇到同名文件自动追加序号避让；任意步骤异常或取消时自动删除临时文件，绝不留下残缺文件。
 
 ### 2. 表头行与非金额业务列识别规则（细化至无歧义）
 - **表头行定位**：

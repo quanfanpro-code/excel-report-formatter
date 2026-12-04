@@ -45,8 +45,16 @@ EDGE_OUT = OUT_DIR / "公开边界反例_已排版.xlsx"
 EDGE_PDF = OUT_DIR / "公开边界反例_已排版.pdf"
 PRECISION_SRC = OUT_DIR / "公开显示精度_源表.xlsx"
 PRECISION_OUT = OUT_DIR / "公开显示精度_已排版.xlsx"
+HARD_SRC = OUT_DIR / "公开实务加固_源表.xlsx"
+HARD_OUT = OUT_DIR / "公开实务加固_已排版.xlsx"
+HARD_PDF = OUT_DIR / "公开实务加固_已排版.pdf"
+ALT_SRC = OUT_DIR / "公开兼容分支_源表.xlsx"
+ALT_OUT = OUT_DIR / "公开兼容分支_已排版.xlsx"
+CELL_SRC = OUT_DIR / "公开格式依赖公式_源表.xlsx"
+CELL_OUT = OUT_DIR / "公开格式依赖公式_已排版.xlsx"
 
 NS_S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+NS_MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 ALLOW_SKIP = "--allow-skip" in sys.argv[1:]
 _RUNNER_READY = False
 
@@ -231,6 +239,113 @@ def build_precision_sample(path: Path) -> None:
     os.replace(patched, path)
 
 
+def build_hard_sample(path: Path) -> None:
+    wb = openpyxl.Workbook()
+
+    # 表 1：小数点前单位缩放（千元、百万元）与末尾缩放
+    ws1 = wb.active
+    ws1.title = "单位缩放"
+    for column, header in enumerate(["千元金额", "百万元金额", "千元尾", "百万元尾"], 1):
+        ws1.cell(1, column, header)
+    for column, code in enumerate(["#,##0,.00", "#,##0,,.00", "#,##0.00,", "#,##0.00,,"], 1):
+        cell = ws1.cell(2, column, 1234567.89)
+        cell.number_format = code
+        ws1.column_dimensions[cell.column_letter].width = 18
+
+    # 表 2：直接隐藏与条件格式隐藏
+    ws2 = wb.create_sheet("隐藏金额")
+    ws2["A1"], ws2["B1"], ws2["C1"] = "项目", "薪酬", "奖金"
+    ws2["A2"], ws2["B2"] = "甲", 987654.32
+    ws2["B2"].number_format = ";;;"
+    ws2["C2"] = 543210.12
+    hidden_rule = DifferentialStyle(numFmt=NumberFormat(numFmtId=202, formatCode=";;;"))
+    ws2.conditional_formatting.add("C2", Rule(type="expression", formula=["TRUE"], dxf=hidden_rule))
+    ws2.column_dimensions["B"].width = 18
+    ws2.column_dimensions["C"].width = 18
+
+    # 表 3：已有打印区，前四行是打印区外备注
+    ws3 = wb.create_sheet("打印区保护")
+    ws3["A1"] = "打印区外内部备注一"
+    ws3["A2"] = "打印区外内部备注二"
+    ws3["A5"], ws3["B5"] = "项目", "金额"
+    for row in range(6, 12):
+        ws3.cell(row, 1, f"项目{row}")
+        ws3.cell(row, 2, row * 100)
+    ws3.print_area = "A5:B11"
+
+    # 表 4：无缓存金额公式与窄列
+    ws4 = wb.create_sheet("未缓存公式")
+    ws4["A1"], ws4["B1"] = "项目", "金额"
+    ws4["A2"], ws4["B2"] = "甲", "=123456789"
+    ws4.column_dimensions["B"].width = 11
+
+    # 表 5：页脚双写与号转义
+    ws5 = wb.create_sheet("页脚转义")
+    ws5["A1"], ws5["B1"] = "项目", "金额"
+    ws5["A2"], ws5["B2"] = "甲", 100
+    ws5.oddFooter.center.text = "批注&&KFF0000 审阅"
+
+    # 表 6：数字格式指定红色的日期
+    ws6 = wb.create_sheet("红色日期")
+    ws6["A1"], ws6["B1"] = "项目", "日期"
+    ws6["A2"], ws6["B2"] = "甲", 45292
+    ws6["B2"].number_format = "[Red]yyyy-mm-dd"
+    ws6.column_dimensions["B"].width = 16
+
+    # 表 7：原来只设置重复列，排版后应保留重复列并补入重复行
+    ws7 = wb.create_sheet("仅重复列")
+    ws7["A1"], ws7["B1"] = "项目", "金额"
+    for row in range(2, 20):
+        ws7.cell(row, 1, f"项目{row}")
+        ws7.cell(row, 2, row * 10)
+    ws7.print_title_cols = "A:B"
+
+    wb.save(path)
+
+
+def build_alt_branch_sample(path: Path) -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "分支表"
+    ws["A1"], ws["B1"] = "项目", "金额"
+    ws["A2"], ws["B2"] = "甲", 100
+    wb.save(path)
+
+    patched = path.with_suffix(".patched.xlsx")
+    with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(patched, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/workbook.xml":
+                text = data.decode("utf-8")
+                text = text.replace("<workbook ", f'<workbook xmlns:mc="{NS_MC}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" ', 1)
+                match = re.search(r"<bookViews>.*?</bookViews>", text, re.DOTALL)
+                if not match:
+                    fail("兼容分支样本缺少 bookViews，无法构造反例")
+                views = match.group(0)
+                replacement = (
+                    "<mc:AlternateContent>"
+                    f'<mc:Choice Requires="x14">{views}</mc:Choice>'
+                    f"<mc:Fallback>{views}</mc:Fallback>"
+                    "</mc:AlternateContent>"
+                )
+                text = text[: match.start()] + replacement + text[match.end() :]
+                data = text.encode("utf-8")
+            zout.writestr(item, data)
+    os.replace(patched, path)
+
+
+def build_cell_formula_sample(path: Path) -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "格式依赖公式"
+    ws["A1"], ws["B1"], ws["C1"] = "项目", "基数", "换算"
+    ws["A2"], ws["B2"] = "甲", 10000.25
+    ws["B2"].number_format = "0.00"
+    ws["C2"] = '=IF(CELL("format",B2)="F2",B2,B2*1000)'
+    wb.calculation.fullCalcOnLoad = True
+    wb.save(path)
+
+
 def ensure_runner() -> Path:
     global _RUNNER_READY
     runner_dir = OUT_DIR / "runner"
@@ -283,6 +398,23 @@ def run_core_formatter(src: Path, dst: Path) -> str:
     output = proc.stdout.strip()
     print(output)
     return output
+
+
+def run_core_formatter_expect_skip(src: Path, dst: Path) -> str:
+    csproj = ensure_runner()
+    if dst.exists():
+        dst.unlink()
+    proc = subprocess.run(
+        ["dotnet", "run", "--no-build", "--project", str(csproj), "--", str(src), str(dst)],
+        capture_output=True,
+        text=True,
+    )
+    combined = (proc.stdout + proc.stderr).strip()
+    print(combined)
+    assert proc.returncode != 0, "核心结构位于兼容分支的工作簿不应被报告为成功"
+    assert not dst.exists(), "核心结构位于兼容分支的工作簿不应生成成品"
+    assert "核心结构位于特殊兼容分支" in combined, f"安全跳过提示不清晰: {combined!r}"
+    return combined
 
 
 def verify_xml_and_cells(path: Path) -> None:
@@ -403,6 +535,72 @@ def verify_precision_sample(path: Path, formatted_stdout: str) -> None:
     assert ws["D2"].number_format == "General", f"显示精度工作簿的公式格式被改写: {ws['D2'].number_format}"
     assert "warnings=1" in formatted_stdout, f"未记录显示精度保护提示: {formatted_stdout}"
     print("PRECISION_XML_CHECKS=PASS")
+
+
+def verify_hard_sample(path: Path) -> None:
+    wb = openpyxl.load_workbook(path, data_only=False)
+
+    scaling = wb["单位缩放"]
+    assert scaling["A2"].number_format == "#,##0,.00", f"千元缩放被改写: {scaling['A2'].number_format}"
+    assert scaling["B2"].number_format == "#,##0,,.00", f"百万元缩放被改写: {scaling['B2'].number_format}"
+    assert scaling["C2"].number_format == "#,##0.00,", f"末尾千元缩放被改写: {scaling['C2'].number_format}"
+    assert scaling["D2"].number_format == "#,##0.00,,", f"末尾百万元缩放被改写: {scaling['D2'].number_format}"
+
+    hidden = wb["隐藏金额"]
+    assert hidden["B2"].number_format == ";;;", f"直接隐藏格式被覆盖: {hidden['B2'].number_format}"
+    formula = wb["未缓存公式"]
+    assert formula["B2"].number_format == "#,##0.00;-#,##0.00", f"无缓存公式未套金额格式: {formula['B2'].number_format}"
+    assert formula.column_dimensions["B"].width is not None and formula.column_dimensions["B"].width >= 16.5, (
+        f"无缓存公式列未按保守宽度拓宽: {formula.column_dimensions['B'].width}"
+    )
+    assert wb["红色日期"]["B2"].number_format == "yyyy-mm-dd", (
+        f"红色日期格式未剥离颜色: {wb['红色日期']['B2'].number_format}"
+    )
+
+    with zipfile.ZipFile(path, "r") as z:
+        styles = ET.fromstring(z.read("xl/styles.xml"))
+        codes = [node.attrib.get("formatCode", "") for node in styles.findall(f".//{{{NS_S}}}numFmt")]
+        assert ";;;" in codes, f"隐藏格式代码丢失: {codes}"
+        assert all("[Red]" not in code for code in codes), f"普通数字格式颜色未剥离: {codes}"
+        dxf_codes = [
+            node.attrib.get("formatCode", "")
+            for node in styles.findall(f".//{{{NS_S}}}dxfs/{{{NS_S}}}dxf/{{{NS_S}}}numFmt")
+        ]
+        assert ";;;" in dxf_codes, f"条件格式隐藏代码丢失: {dxf_codes}"
+
+        workbook = ET.fromstring(z.read("xl/workbook.xml"))
+        names = {
+            (dn.attrib.get("name"), dn.attrib.get("localSheetId")): dn.text
+            for dn in workbook.findall(f".//{{{NS_S}}}definedName")
+        }
+        assert names.get(("_xlnm.Print_Area", "2")) == "'打印区保护'!$A$5:$B$11", (
+            f"已有打印区被改动: {names.get(('_xlnm.Print_Area', '2'))}"
+        )
+        assert names.get(("_xlnm.Print_Titles", "2")) == "'打印区保护'!$5:$5", (
+            f"重复表头越过打印区首行: {names.get(('_xlnm.Print_Titles', '2'))}"
+        )
+        merged_titles = names.get(("_xlnm.Print_Titles", "6")) or ""
+        assert "'仅重复列'!$A:$B" in merged_titles and "'仅重复列'!$1:$1" in merged_titles, (
+            f"仅重复列未补入重复行: {merged_titles!r}"
+        )
+
+        footer = ET.fromstring(z.read("xl/worksheets/sheet5.xml")).find(f"{{{NS_S}}}headerFooter")
+        footer_text = footer.find(f"{{{NS_S}}}oddFooter").text or ""
+        assert "&&KFF0000" in footer_text, f"页脚双写与号被误删: {footer_text!r}"
+
+        page_setup = ET.fromstring(z.read("xl/worksheets/sheet1.xml")).find(f"{{{NS_S}}}pageSetup")
+        assert page_setup is not None and page_setup.attrib.get("paperSize") == "9"
+
+    print("HARD_XML_CHECKS=PASS")
+
+
+def verify_cell_formula_sample(path: Path, formatted_stdout: str) -> None:
+    assert "依赖显示格式的公式" in formatted_stdout, f"未提示依赖显示格式的公式: {formatted_stdout}"
+    wb = openpyxl.load_workbook(path, data_only=False)
+    ws = wb["格式依赖公式"]
+    assert ws["B2"].number_format == "0.00", f"依赖显示格式的公式工作簿被改写数字格式: {ws['B2'].number_format}"
+    assert "CELL(" in (ws["C2"].value or ""), f"公式文本被改动: {ws['C2'].value!r}"
+    print("CELL_FORMULA_XML_CHECKS=PASS")
 
 
 def verify_officecli(path: Path) -> None:
@@ -564,6 +762,97 @@ def verify_edge_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
     print("EDGE_PDF_CHECK=PASS")
 
 
+def verify_hard_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
+    if not require_python_dependency("win32com.client", "HARD_EXCEL_COM_CHECK"):
+        return
+    if not require_python_dependency("pymupdf", "HARD_PDF_CHECK"):
+        return
+
+    import win32com.client  # type: ignore
+    import pymupdf  # type: ignore
+
+    excel = win32com.client.DispatchEx("Excel.Application")
+    excel.Visible = False
+    excel.DisplayAlerts = False
+    try:
+        wb = excel.Workbooks.Open(str(xlsx_path), ReadOnly=True)
+        try:
+            scaling = wb.Worksheets("单位缩放")
+            assert scaling.Range("A2").Text.strip() == "1,234.57", f"千元显示异常: {scaling.Range('A2').Text!r}"
+            assert scaling.Range("B2").Text.strip() == "1.23", f"百万元显示异常: {scaling.Range('B2').Text!r}"
+            assert scaling.Range("C2").Text.strip() == "1,234.57", f"末尾千元显示异常: {scaling.Range('C2').Text!r}"
+            assert scaling.Range("D2").Text.strip() == "1.23", f"末尾百万元显示异常: {scaling.Range('D2').Text!r}"
+
+            hidden = wb.Worksheets("隐藏金额")
+            assert hidden.Range("B2").Text.strip() == "", f"直接隐藏金额被暴露: {hidden.Range('B2').Text!r}"
+            assert hidden.Range("C2").Text.strip() == "", f"条件格式隐藏金额被暴露: {hidden.Range('C2').Text!r}"
+
+            formula_text = wb.Worksheets("未缓存公式").Range("B2").Text.strip()
+            assert "#" not in formula_text and formula_text == "123,456,789.00", (
+                f"无缓存金额公式仍显示井号: {formula_text!r}"
+            )
+            print_area = wb.Worksheets("打印区保护").PageSetup.PrintArea
+            assert "$A$5:$B$11" in print_area, f"已有打印区被改动: {print_area!r}"
+            titles = wb.Worksheets("仅重复列").PageSetup
+            assert "$A:$B" in titles.PrintTitleColumns, f"重复列丢失: {titles.PrintTitleColumns!r}"
+            assert "$1:$1" in titles.PrintTitleRows, f"重复行未补入: {titles.PrintTitleRows!r}"
+
+            if pdf_path.exists():
+                pdf_path.unlink()
+            wb.ExportAsFixedFormat(0, str(pdf_path))
+        finally:
+            wb.Close(SaveChanges=False)
+    finally:
+        excel.Quit()
+    print("HARD_EXCEL_COM_CHECK=PASS")
+
+    doc = pymupdf.open(str(pdf_path))
+    pages = [page.get_text() for page in doc]
+    spans = [
+        span
+        for page in doc
+        for block in page.get_text("dict")["blocks"]
+        for line in block.get("lines", [])
+        for span in line.get("spans", [])
+        if span["text"].strip()
+    ]
+    doc.close()
+    text = "\n".join(pages)
+    assert "###" not in text, "实务加固样本 PDF 仍出现井号"
+    assert "打印区外内部备注" not in text, "打印区外备注被带入 PDF"
+    assert "批注&KFF0000 审阅" in text.replace("\n", ""), f"页脚转义文字未完整显示: {text[:800]!r}"
+    assert "987,654.32" not in text and "543,210.12" not in text, "隐藏金额出现在 PDF"
+    date_spans = [span for span in spans if "2024-01-01" in span["text"]]
+    assert date_spans, "PDF 未找到日期文本"
+    assert all(span["color"] == 0 for span in date_spans), f"红色日期未去色: {[span['color'] for span in date_spans]}"
+    print("HARD_PDF_CHECK=PASS")
+
+
+def verify_cell_formula_excel(xlsx_path: Path) -> None:
+    if not require_python_dependency("win32com.client", "CELL_FORMULA_EXCEL_CHECK"):
+        return
+
+    import win32com.client  # type: ignore
+
+    excel = win32com.client.DispatchEx("Excel.Application")
+    excel.Visible = False
+    excel.DisplayAlerts = False
+    try:
+        wb = excel.Workbooks.Open(str(xlsx_path), ReadOnly=True)
+        try:
+            excel.CalculateFull()
+            ws = wb.Worksheets("格式依赖公式")
+            assert ws.Range("B2").NumberFormat == "0.00", f"依赖格式公式的基数格式被改动: {ws.Range('B2').NumberFormat}"
+            assert abs(float(ws.Range("C2").Value) - 10000.25) < 0.001, (
+                f"依赖显示格式的公式重算结果被改变: {ws.Range('C2').Value}"
+            )
+        finally:
+            wb.Close(SaveChanges=False)
+    finally:
+        excel.Quit()
+    print("CELL_FORMULA_EXCEL_CHECK=PASS")
+
+
 def verify_precision_excel(xlsx_path: Path) -> None:
     if not require_python_dependency("win32com.client", "PRECISION_EXCEL_CHECK"):
         return
@@ -610,21 +899,31 @@ def main() -> None:
     build_public_sample(SRC_XLSX)
     build_edge_sample(EDGE_SRC)
     build_precision_sample(PRECISION_SRC)
+    build_hard_sample(HARD_SRC)
+    build_alt_branch_sample(ALT_SRC)
+    build_cell_formula_sample(CELL_SRC)
 
     run_core_formatter(SRC_XLSX, OUT_XLSX)
-    edge_stdout = run_core_formatter(EDGE_SRC, EDGE_OUT)
+    run_core_formatter(EDGE_SRC, EDGE_OUT)
     precision_stdout = run_core_formatter(PRECISION_SRC, PRECISION_OUT)
+    run_core_formatter(HARD_SRC, HARD_OUT)
+    cell_stdout = run_core_formatter(CELL_SRC, CELL_OUT)
+    run_core_formatter_expect_skip(ALT_SRC, ALT_OUT)
 
     verify_xml_and_cells(OUT_XLSX)
     verify_edge_sample(EDGE_OUT)
     verify_precision_sample(PRECISION_OUT, precision_stdout)
+    verify_hard_sample(HARD_OUT)
+    verify_cell_formula_sample(CELL_OUT, cell_stdout)
 
-    for output in (OUT_XLSX, EDGE_OUT, PRECISION_OUT):
+    for output in (OUT_XLSX, EDGE_OUT, PRECISION_OUT, HARD_OUT, CELL_OUT):
         verify_officecli(output)
 
     verify_excel_and_pdf(OUT_XLSX, OUT_PDF)
     verify_edge_excel_and_pdf(EDGE_OUT, EDGE_PDF)
     verify_precision_excel(PRECISION_OUT)
+    verify_hard_excel_and_pdf(HARD_OUT, HARD_PDF)
+    verify_cell_formula_excel(CELL_OUT)
     verify_publish_licenses()
     print(f"ARTIFACTS_DIR={OUT_DIR}")
     print("ALL_CHECKS=PASS")

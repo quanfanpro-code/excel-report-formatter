@@ -1,12 +1,16 @@
 using System.Globalization;
 using System.IO.Compression;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 
 namespace Excel数值格式批处理器.Core.OpenXml;
 
 public sealed record WorksheetPartInfo(int LocalSheetIndex, string SheetId, string Name, string State, string EntryPath);
+
+/// <summary>工作簿使用了当前无法安全改写的非标准底层结构。</summary>
+public sealed class UnsupportedWorkbookStructureException(string message) : Exception(message);
 
 public static class OpenXmlPackageHelper
 {
@@ -23,6 +27,12 @@ public static class OpenXmlPackageHelper
     private const string DefaultThemePath = "xl/theme/theme1.xml";
     private const int MaxColumn = 16_384;
     private const int MaxRow = 1_048_576;
+
+    public const string UnsupportedCoreAlternateContentMessage =
+        "检测到工作簿核心结构位于特殊兼容分支，为避免损坏文件已自动跳过；建议在 Excel 中另存为标准工作簿后再处理";
+
+    private static readonly Regex CellFunctionCall = new(
+        @"\bCELL\s*\(", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private static readonly Uri PackageUri = new("https://package.invalid/");
 
@@ -85,6 +95,24 @@ public static class OpenXmlPackageHelper
             {
                 var doc = LoadXmlEntry(archive, workbookPath);
                 isStrictOpenXml = doc.Root?.Name.Namespace == StrictSpreadsheetNs;
+                if (!isStrictOpenXml)
+                {
+                    if (ContainsCoreStructureInAlternateContent(doc.Root!))
+                    {
+                        throw new UnsupportedWorkbookStructureException(UnsupportedCoreAlternateContentMessage);
+                    }
+
+                    if (archive.GetEntry(GetPartRelsPath(workbookPath)) is not null)
+                    {
+                        foreach (var part in ReadWorksheetParts(archive))
+                        {
+                            if (ContainsCoreStructureInAlternateContent(LoadXmlEntry(archive, part.EntryPath).Root!))
+                            {
+                                throw new UnsupportedWorkbookStructureException(UnsupportedCoreAlternateContentMessage);
+                            }
+                        }
+                    }
+                }
             }
         }
         catch (InvalidDataException exception)
@@ -284,6 +312,109 @@ public static class OpenXmlPackageHelper
         return value is not null
             && (value.Equals("0", StringComparison.OrdinalIgnoreCase) || value.Equals("false", StringComparison.OrdinalIgnoreCase));
     }
+
+    /// <summary>
+    /// 判断工作簿或工作表是否把核心结构放进了兼容分支。
+    /// 位于 extLst 内的兼容分支属于正常扩展，绝不误判；分支内只有非主命名空间扩展元素时也放行。
+    /// </summary>
+    public static bool ContainsCoreStructureInAlternateContent(XElement root)
+    {
+        foreach (var alternate in root.Descendants(MarkupCompatibilityNs + "AlternateContent"))
+        {
+            if (alternate.Ancestors(SpreadsheetNs + "extLst").Any())
+            {
+                continue;
+            }
+
+            foreach (var branch in alternate.Elements())
+            {
+                if (branch.Name != MarkupCompatibilityNs + "Choice" && branch.Name != MarkupCompatibilityNs + "Fallback")
+                {
+                    continue;
+                }
+
+                foreach (var element in branch.DescendantsAndSelf())
+                {
+                    if (IsCoreStructureElement(element.Name))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsCoreStructureElement(XName name) =>
+        name.Namespace == SpreadsheetNs
+        && name != SpreadsheetNs + "extLst"
+        && (Array.IndexOf(WorkbookOrder, name) >= 0
+            || Array.IndexOf(WorksheetOrder, name) >= 0
+            || name == SpreadsheetNs + "row"
+            || name == SpreadsheetNs + "c");
+
+    /// <summary>扫描工作表中的全部公式，判断是否存在依赖单元格显示格式的公式（如 CELL 函数）。</summary>
+    public static bool ContainsFormatDependentFormula(XElement worksheetRoot) =>
+        worksheetRoot.Descendants(SpreadsheetNs + "f")
+            .Any(formula => ContainsFormatDependentFormulaText(formula.Value));
+
+    internal static bool ContainsFormatDependentFormulaText(string? formula)
+    {
+        if (string.IsNullOrEmpty(formula))
+        {
+            return false;
+        }
+
+        // 先剔除双引号内的普通文字，避免把 =\"CELL(\" 这类字符串误判为函数调用。
+        var builder = new StringBuilder(formula.Length);
+        var inString = false;
+        for (var i = 0; i < formula.Length; i++)
+        {
+            var character = formula[i];
+            if (character == '"')
+            {
+                if (inString && i + 1 < formula.Length && formula[i + 1] == '"')
+                {
+                    i++;
+                    continue;
+                }
+
+                inString = !inString;
+                continue;
+            }
+
+            if (!inString)
+            {
+                builder.Append(character);
+            }
+        }
+
+        return CellFunctionCall.IsMatch(builder.ToString());
+    }
+
+    /// <summary>按行属性或首个带地址的单元格推断行号；缺省时顺延上一行。</summary>
+    internal static int ResolveRowIndex(XElement row, int previousRow)
+    {
+        if ((int?)row.Attribute("r") is { } explicitRow)
+        {
+            return explicitRow;
+        }
+
+        if (row.Elements(SpreadsheetNs + "c").FirstOrDefault() is { } first
+            && (string?)first.Attribute("r") is { } address)
+        {
+            return ParseCellReference(address).Row;
+        }
+
+        return previousRow + 1;
+    }
+
+    /// <summary>按单元格地址推断列号；缺省时顺延同一行内的前一格。</summary>
+    internal static int ResolveColumnIndex(XElement cell, int previousColumn) =>
+        (string?)cell.Attribute("r") is { } address
+            ? ParseCellReference(address).Column
+            : previousColumn + 1;
 
     /// <summary>按文档顺序取得工作表全部行（含 mc:AlternateContent 各分支），用于改写与门禁。</summary>
     internal static IEnumerable<XElement> EnumerateAllRows(XElement worksheetRoot) =>

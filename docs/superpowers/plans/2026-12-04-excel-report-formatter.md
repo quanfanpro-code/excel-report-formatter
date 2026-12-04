@@ -295,7 +295,7 @@
      - 复制源文件到目标目录同级隐藏临时文件 `.<文件名>.<guid>.tmp.xlsx`；
      - 单次打开 `ZipArchive`（Update 模式）按顺序执行：`ThemeFontRewriter` → `StylesheetRewriter`（含 `sharedStrings.xml`）→ 逐工作表 `HeaderAndColumnAnalyzer` + `NumberFormatRewriter` + `A4PageLayoutAnalyzer` + `PrintLayoutRewriter` → 回写 `styles.xml`、`workbook.xml`、`sharedStrings.xml`（在深层循环持续调用 `cancellationToken.ThrowIfCancellationRequested()`）；
      - 释放归档后执行 `WorkbookIntegrityValidator.Validate(sourcePath, tempOutputPath, cancellationToken)`；
-     - 门禁通过后 `File.Move(tempOutputPath, outputPath, overwrite: true)` 原子落盘；
+     - 门禁通过后落盘到输出路径；不覆盖已有成品，同名文件自动追加序号避让，绝不静默改写此前已复核的成果；
      - 任何异常或取消在 `catch`/`finally` 自动清理临时文件，单文件失败记录到 `FailedMessages` 不中断整批其他文件。
 
 **TDD 步骤**：

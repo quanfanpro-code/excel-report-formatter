@@ -4,6 +4,9 @@ using System.Text.RegularExpressions;
 
 public sealed class FileBatchPlanner
 {
+    // 为 Windows 单段文件名预留安全余量，避免 253 字符源名加后缀后落盘失败。
+    private const int MaxOutputFileNameLength = 250;
+
     public IReadOnlyList<PlannedFileOperation> Plan(BatchRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -277,7 +280,24 @@ public sealed class FileBatchPlanner
     private static string WithFileNameSuffix(string path, string suffix)
     {
         var directory = Path.GetDirectoryName(path) ?? string.Empty;
+        var extension = Path.GetExtension(path);
         var name = Path.GetFileNameWithoutExtension(path);
-        return Path.Combine(directory, $"{name}{suffix}{Path.GetExtension(path)}");
+        var budget = Math.Max(1, MaxOutputFileNameLength - suffix.Length - extension.Length);
+        if (name.Length > budget)
+        {
+            var length = budget;
+            if (char.IsHighSurrogate(name[length - 1]))
+            {
+                length--;
+            }
+
+            name = name[..length].TrimEnd(' ', '.');
+            if (name.Length == 0)
+            {
+                name = "_";
+            }
+        }
+
+        return Path.Combine(directory, $"{name}{suffix}{extension}");
     }
 }

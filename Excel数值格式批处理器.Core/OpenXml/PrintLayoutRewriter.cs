@@ -12,14 +12,8 @@ public sealed class PrintLayoutRewriter
     private static readonly XName[] HeaderFooterOrder =
         "oddHeader oddFooter evenHeader evenFooter firstHeader firstFooter"
             .Split(' ').Select(Ns.GetName).ToArray();
-    private static readonly Regex HeaderFooterColorCode = new(
-        @"&[Kk][0-9A-Fa-f]{6}", RegexOptions.CultureInvariant);
-    private static readonly Regex HeaderFooterFontCode = new(
-        "&\"([^\"]*)\"", RegexOptions.CultureInvariant);
-    private static readonly Regex HeaderFooterSectionCode = new(
-        "&[LCRlcr]", RegexOptions.CultureInvariant);
     private static readonly Regex HeaderFooterControlCode = new(
-        "&\"[^\"]*\"|&[A-Za-z]\\d*|&\\d+", RegexOptions.CultureInvariant);
+        @"&[A-Za-z]\d*|&\d+", RegexOptions.CultureInvariant);
 
     public void RewriteWorksheet(XDocument worksheetDoc, A4PagePlan plan, CancellationToken cancellationToken = default)
     {
@@ -97,7 +91,8 @@ public sealed class PrintLayoutRewriter
         }
     }
 
-    internal static IReadOnlyList<SheetBounds> TryReadExistingPrintAreas(XDocument workbookDoc, int localSheetIndex)
+    internal static IReadOnlyList<SheetBounds> TryReadExistingPrintAreas(
+        XDocument workbookDoc, int localSheetIndex, SheetBounds? usedBounds = null)
     {
         var defined = FindDefinedNameContainers(workbookDoc.Root!).Elements(Ns + "definedName")
             .FirstOrDefault(node => (int?)node.Attribute("localSheetId") == localSheetIndex
@@ -108,23 +103,99 @@ public sealed class PrintLayoutRewriter
             return [];
         }
 
+        var fallback = usedBounds is { IsEmpty: false } bounds ? bounds : new SheetBounds(1, 1, 1, 1, false);
         var areas = new List<SheetBounds>();
         foreach (var segment in SplitPrintAreas(formula))
         {
             var bang = segment.LastIndexOf('!');
             var rangeText = bang >= 0 ? segment[(bang + 1)..].Trim() : segment;
-            try
-            {
-                var (sr, sc, er, ec) = OpenXmlPackageHelper.ParseRangeReference(rangeText);
-                areas.Add(new SheetBounds(Math.Min(sr, er), Math.Max(sr, er), Math.Min(sc, ec), Math.Max(sc, ec), false));
-            }
-            catch (FormatException)
+            if (!TryParsePrintAreaRange(rangeText, fallback, out var area))
             {
                 return [];
             }
+
+            areas.Add(area);
         }
 
         return areas;
+    }
+
+    /// <summary>
+    /// 支持普通单元格区域、整列（如 $A:$B）和整行（如 $1:$50）三种打印区地址。
+    /// 整列缺少行范围时按工作表实际使用行补齐，整行缺少列范围时按实际使用列补齐。
+    /// </summary>
+    private static bool TryParsePrintAreaRange(string rangeText, SheetBounds fallback, out SheetBounds bounds)
+    {
+        bounds = default;
+        var text = rangeText.Trim();
+        var separator = text.IndexOf(':');
+        var first = separator >= 0 ? text[..separator] : text;
+        var second = separator >= 0 ? text[(separator + 1)..] : text;
+        if (!TryParsePrintAreaEndpoint(first, out var startRow, out var startColumn)
+            || !TryParsePrintAreaEndpoint(second, out var endRow, out var endColumn))
+        {
+            return false;
+        }
+
+        if ((startRow is null) != (endRow is null) || (startColumn is null) != (endColumn is null))
+        {
+            return false;
+        }
+
+        var minRow = startRow ?? fallback.MinRow;
+        var maxRow = endRow ?? fallback.MaxRow;
+        var minColumn = startColumn ?? fallback.MinColumn;
+        var maxColumn = endColumn ?? fallback.MaxColumn;
+        bounds = new SheetBounds(Math.Min(minRow, maxRow), Math.Max(minRow, maxRow),
+            Math.Min(minColumn, maxColumn), Math.Max(minColumn, maxColumn), false);
+        return true;
+    }
+
+    private static bool TryParsePrintAreaEndpoint(string token, out int? row, out int? column)
+    {
+        row = null;
+        column = null;
+        var text = token.Replace("$", "", StringComparison.Ordinal).Trim();
+        if (text.Length == 0)
+        {
+            return false;
+        }
+
+        if (text.All(char.IsAsciiDigit))
+        {
+            if (!int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedRow) || parsedRow < 1)
+            {
+                return false;
+            }
+
+            row = parsedRow;
+            return true;
+        }
+
+        if (text.All(char.IsAsciiLetter))
+        {
+            try
+            {
+                column = OpenXmlPackageHelper.ColumnNameToIndex(text);
+                return true;
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+        }
+
+        try
+        {
+            var cell = OpenXmlPackageHelper.ParseCellReference(token);
+            row = cell.Row;
+            column = cell.Column;
+            return true;
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -199,7 +270,8 @@ public sealed class PrintLayoutRewriter
     }
 
     /// <summary>
-    /// 保留已有页眉页脚文字、位置与页码字段，只移除颜色代码并把西文字体统一为新罗马。
+    /// 保留已有页眉页脚文字、位置与页码字段，只移除真正未转义的颜色代码并把西文字体统一为新罗马。
+    /// 双写 && 表示一个字面量 &，必须原样保留，绝不能把其中的 &K... 当成颜色代码删除。
     /// </summary>
     internal static string CleanHeaderFooterText(string text)
     {
@@ -208,47 +280,112 @@ public sealed class PrintLayoutRewriter
             return text;
         }
 
-        var result = new StringBuilder(text.Length);
+        var result = new StringBuilder(text.Length + 32);
+        var sectionHasFont = false;
+        var sectionHasText = false;
         var position = 0;
         while (position < text.Length)
         {
-            var section = HeaderFooterSectionCode.Match(text, position);
-            if (!section.Success)
+            var character = text[position];
+            if (character != '&')
             {
-                result.Append(CleanHeaderFooterSegment(text[position..]));
-                break;
+                AppendText(character);
+                position++;
+                continue;
             }
 
-            if (section.Index > position)
+            if (position + 1 >= text.Length)
             {
-                result.Append(CleanHeaderFooterSegment(text[position..section.Index]));
+                AppendText(character);
+                position++;
+                continue;
             }
 
-            var nextSection = HeaderFooterSectionCode.Match(text, section.Index + section.Length);
-            var end = nextSection.Success ? nextSection.Index : text.Length;
-            result.Append(section.Value);
-            result.Append(CleanHeaderFooterSegment(text[(section.Index + section.Length)..end]));
-            position = end;
+            var next = text[position + 1];
+            if (next == '&')
+            {
+                AppendText('&');
+                AppendText('&');
+                position += 2;
+                continue;
+            }
+
+            if (next is 'L' or 'C' or 'R' or 'l' or 'c' or 'r')
+            {
+                result.Append('&').Append(next);
+                sectionHasFont = false;
+                sectionHasText = false;
+                position += 2;
+                continue;
+            }
+
+            if (next is 'K' or 'k'
+                && position + 7 < text.Length
+                && IsHexColor(text.AsSpan(position + 2, 6)))
+            {
+                position += 8;
+                continue;
+            }
+
+            if (next == '"')
+            {
+                var closing = text.IndexOf('"', position + 2);
+                if (closing > position)
+                {
+                    var fontSpec = text[(position + 2)..closing];
+                    result.Append(NormalizeHeaderFooterFont(fontSpec));
+                    sectionHasFont = true;
+                    position = closing + 1;
+                    continue;
+                }
+            }
+
+            if (char.IsAsciiLetter(next) || char.IsAsciiDigit(next))
+            {
+                var control = HeaderFooterControlCode.Match(text, position);
+                if (control.Success && control.Index == position)
+                {
+                    // 页码、总页数、工作表名等字段代码原样保留，且不作为普通文字触发字体前缀。
+                    result.Append(control.Value);
+                    position += control.Length;
+                    continue;
+                }
+            }
+
+            result.Append(character);
+            position++;
         }
 
         return result.ToString();
+
+        void AppendText(char value)
+        {
+            if (!sectionHasText && !char.IsWhiteSpace(value))
+            {
+                if (!sectionHasFont)
+                {
+                    result.Append("&\"Times New Roman,Regular\"");
+                    sectionHasFont = true;
+                }
+
+                sectionHasText = true;
+            }
+
+            result.Append(value);
+        }
     }
 
-    private static string CleanHeaderFooterSegment(string segment)
+    private static bool IsHexColor(ReadOnlySpan<char> value)
     {
-        if (segment.Length == 0)
+        foreach (var character in value)
         {
-            return segment;
+            if (!char.IsAsciiHexDigit(character))
+            {
+                return false;
+            }
         }
 
-        var cleaned = HeaderFooterColorCode.Replace(segment, string.Empty);
-        cleaned = HeaderFooterFontCode.Replace(cleaned, match => NormalizeHeaderFooterFont(match.Groups[1].Value));
-        if (!HeaderFooterFontCode.IsMatch(cleaned) && HasHeaderFooterText(cleaned))
-        {
-            cleaned = "&\"Times New Roman,Regular\"" + cleaned;
-        }
-
-        return cleaned;
+        return value.Length == 6;
     }
 
     private static string NormalizeHeaderFooterFont(string fontSpec)
@@ -262,9 +399,6 @@ public sealed class PrintLayoutRewriter
         var styleName = bold && italic ? "Bold Italic" : bold ? "Bold" : italic ? "Italic" : "Regular";
         return $"&\"{ExcelFormattingRules.GetTargetWesternFontName()},{styleName}\"";
     }
-
-    private static bool HasHeaderFooterText(string segment) =>
-        HeaderFooterControlCode.Replace(segment, string.Empty).Trim().Length > 0;
 
     private static void EnsureSingleFooterSlot(XElement headerFooter, string localName)
     {
@@ -310,16 +444,45 @@ public sealed class PrintLayoutRewriter
 
             foreach (var names in containers)
             {
-                if (names.Elements(Ns + "definedName").Any(node =>
+                var existing = names.Elements(Ns + "definedName").FirstOrDefault(node =>
                     (int?)node.Attribute("localSheetId") == localSheetIndex
-                    && string.Equals((string?)node.Attribute("name"), name, StringComparison.OrdinalIgnoreCase)))
+                    && string.Equals((string?)node.Attribute("name"), name, StringComparison.OrdinalIgnoreCase));
+                if (existing is null)
                 {
-                    continue;
+                    names.Add(new XElement(Ns + "definedName", new XAttribute("name", name), new XAttribute("localSheetId", localSheetIndex), formula));
                 }
-
-                names.Add(new XElement(Ns + "definedName", new XAttribute("name", name), new XAttribute("localSheetId", localSheetIndex), formula));
+                else if (string.Equals(name, "_xlnm.Print_Titles", StringComparison.Ordinal))
+                {
+                    MergePrintTitles(existing, formula);
+                }
             }
         }
+    }
+
+    /// <summary>
+    /// 已有重复列而缺少重复行时，保留原重复列并补入重复行；已有重复行时不重复追加。
+    /// </summary>
+    private static void MergePrintTitles(XElement existing, string rowFormula)
+    {
+        var current = existing.Value.Trim();
+        if (current.Length == 0)
+        {
+            existing.Value = rowFormula;
+            return;
+        }
+
+        foreach (var segment in SplitPrintAreas(current))
+        {
+            var bang = segment.LastIndexOf('!');
+            var rangeText = (bang >= 0 ? segment[(bang + 1)..] : segment).Trim();
+            // 含数字即表示已覆盖具体行（整行区域或单元格区域），无需再补重复行。
+            if (rangeText.Any(char.IsAsciiDigit))
+            {
+                return;
+            }
+        }
+
+        existing.Value = current + "," + rowFormula;
     }
 
     private static IReadOnlyList<XElement> EnsureDefinedNameContainers(XElement workbook)

@@ -25,3 +25,7 @@ Desktop.ini
 
 # Local independent review logs containing machine-specific paths
 docs/reviews/*independent-review*.md
+
+__pycache__/
+*.pyc
+

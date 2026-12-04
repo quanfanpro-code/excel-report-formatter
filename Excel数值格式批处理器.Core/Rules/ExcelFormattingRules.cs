@@ -96,7 +96,9 @@ public static class ExcelFormattingRules
         && DateFormatTokens.Matches(numberFormat).Any(match => match.Groups["date"].Success);
 
     /// <summary>
-    /// 检测自定义数字格式各数值区段末尾的单位缩放逗号（一个逗号除以一千，两个除以一百万）。
+    /// 检测自定义数字格式的单位缩放逗号（一个逗号除以一千，两个除以一百万）。
+    /// 既识别数字区段末尾的逗号（如 #,##0.00,），也识别紧跟在整数位占位符后、
+    /// 小数点前的缩放逗号（如 #,##0,.00 与 #,##0,,.00）。
     /// 引号内文字、反斜杠转义、方括号颜色或条件均不参与判断。
     /// </summary>
     public static int CountUnitScalingCommas(string? numberFormat)
@@ -109,7 +111,6 @@ public static class ExcelFormattingRules
         var total = 0;
         foreach (var section in SplitFormatSections(numberFormat))
         {
-            var lastPlaceholder = -1;
             for (var i = 0; i < section.Length; i++)
             {
                 var character = section[i];
@@ -133,32 +134,30 @@ public static class ExcelFormattingRules
                     continue;
                 }
 
-                if (character is '0' or '#' or '?')
+                if (character != ',')
                 {
-                    lastPlaceholder = i;
+                    continue;
                 }
-            }
 
-            if (lastPlaceholder < 0)
-            {
-                continue;
-            }
+                var runEnd = i;
+                while (runEnd + 1 < section.Length && section[runEnd + 1] == ',')
+                {
+                    runEnd++;
+                }
 
-            for (var i = lastPlaceholder + 1; i < section.Length; i++)
-            {
-                var character = section[i];
-                if (character == '\\')
+                var previous = i > 0 ? section[i - 1] : '\0';
+                var nextIndex = runEnd + 1;
+                var next = nextIndex < section.Length ? section[nextIndex] : '\0';
+                var previousIsPlaceholder = previous is '0' or '#' or '?';
+                var nextIsPlaceholder = next is '0' or '#' or '?';
+
+                // 千分位逗号后面紧跟另一个占位符，属于分组而非单位缩放。
+                if (previousIsPlaceholder && (next == '\0' || next == '.' || !nextIsPlaceholder))
                 {
-                    i++;
+                    total += runEnd - i + 1;
                 }
-                else if (character == '"' || character == '[')
-                {
-                    break;
-                }
-                else if (character == ',')
-                {
-                    total++;
-                }
+
+                i = runEnd;
             }
         }
 
@@ -166,6 +165,72 @@ public static class ExcelFormattingRules
     }
 
     public static bool HasUnitScalingCommas(string? numberFormat) => CountUnitScalingCommas(numberFormat) > 0;
+
+    /// <summary>
+    /// 判断格式是否含真正的数字占位符；引号文字、转义字符和方括号内容不参与判断。
+    /// </summary>
+    public static bool ContainsDigitPlaceholder(string? formatCode)
+    {
+        if (string.IsNullOrWhiteSpace(formatCode))
+        {
+            return false;
+        }
+
+        for (var i = 0; i < formatCode.Length; i++)
+        {
+            var character = formatCode[i];
+            if (character == '\\')
+            {
+                i++;
+            }
+            else if (character == '"')
+            {
+                var end = formatCode.IndexOf('"', i + 1);
+                i = end < 0 ? formatCode.Length : end;
+            }
+            else if (character == '[')
+            {
+                var end = formatCode.IndexOf(']', i + 1);
+                i = end < 0 ? formatCode.Length : end;
+            }
+            else if (character is '0' or '#' or '?')
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 识别刻意隐藏数值的格式，例如 ;;;、;、;;、空引号或去色后各数值区段均无数字占位符的格式。
+    /// 这类格式必须原样保留，绝不能覆盖为金额格式而把原本隐藏的数值暴露出来。
+    /// </summary>
+    public static bool IsHiddenNumberFormat(string? numberFormat)
+    {
+        if (string.IsNullOrWhiteSpace(numberFormat))
+        {
+            return false;
+        }
+
+        var trimmed = numberFormat.Trim();
+        if (trimmed.Equals("General", StringComparison.OrdinalIgnoreCase) || IsDateNumberFormat(trimmed))
+        {
+            return false;
+        }
+
+        var hasSection = false;
+        foreach (var section in SplitFormatSections(numberFormat))
+        {
+            hasSection = true;
+            if (ContainsDigitPlaceholder(section))
+            {
+                return false;
+            }
+        }
+
+        return hasSection;
+    }
 
     /// <summary>列头明确表达金额含义时返回 true，用于压过“最左列递增整数=序号”的启发式。</summary>
     public static bool IsExplicitMonetaryHeaderText(string? headerText)

@@ -20,7 +20,12 @@ public sealed class HeaderAndColumnAnalyzer
     }.ToFrozenSet(StringComparer.Ordinal);
 
     public ColumnAnalysisResult Analyze(
-        XDocument worksheetDoc, IReadOnlyList<string> sharedStrings, CancellationToken cancellationToken = default)
+        XDocument worksheetDoc, IReadOnlyList<string> sharedStrings, CancellationToken cancellationToken = default) =>
+        Analyze(worksheetDoc, sharedStrings, headerSearchStartRow: null, cancellationToken);
+
+    /// <summary>可在已有打印区场景下限定从打印区首行开始识别表头。</summary>
+    public ColumnAnalysisResult Analyze(XDocument worksheetDoc, IReadOnlyList<string> sharedStrings,
+        int? headerSearchStartRow, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var (bounds, rows) = ReadRows(worksheetDoc.Root!, sharedStrings, cancellationToken);
@@ -29,7 +34,7 @@ public sealed class HeaderAndColumnAnalyzer
             return new ColumnAnalysisResult(bounds, 0, 0, FrozenSet<int>.Empty, FrozenDictionary<int, string>.Empty);
         }
 
-        var (headerStart, headerEnd) = FindHeaderRows(rows, bounds, cancellationToken);
+        var (headerStart, headerEnd) = FindHeaderRows(rows, bounds, headerSearchStartRow, cancellationToken);
         var headers = ReadColumnHeaders(rows, headerStart, headerEnd, cancellationToken);
         var excluded = BuildExcludedColumns(headers);
         var firstHeaderIsMonetary = headers.TryGetValue(bounds.MinColumn, out var firstHeader)
@@ -106,7 +111,14 @@ public sealed class HeaderAndColumnAnalyzer
             .Select(cell => cell.Text!.Trim())
             .Where(text => text.Length > 0)
             .ToList();
-        if (texts.Count == 0 || !texts.Any(StrongHeaderLabels.Contains))
+        if (texts.Count == 0)
+        {
+            return false;
+        }
+
+        // 必须是两个以上互相独立的明确表头列名，普通说明行里的单个“项目”绝不能重置主表列保护。
+        var strongHeaderCount = texts.Where(StrongHeaderLabels.Contains).Distinct(StringComparer.Ordinal).Count();
+        if (strongHeaderCount < 2)
         {
             return false;
         }
@@ -186,19 +198,12 @@ public sealed class HeaderAndColumnAnalyzer
         foreach (var row in OpenXmlPackageHelper.EnumerateAnalysisRows(root))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            rowIndex = (int?)row.Attribute("r") ?? rowIndex + 1;
+            rowIndex = OpenXmlPackageHelper.ResolveRowIndex(row, rowIndex);
             var column = 0;
             foreach (var element in OpenXmlPackageHelper.EnumerateAnalysisCells(row))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if ((string?)element.Attribute("r") is { } address)
-                {
-                    (rowIndex, column) = OpenXmlPackageHelper.ParseCellReference(address);
-                }
-                else
-                {
-                    column++;
-                }
+                column = OpenXmlPackageHelper.ResolveColumnIndex(element, column);
 
                 var hasFormula = element.Element(Ns + "f") is not null;
                 var (hasValue, text, number) = ReadCellValue(element, sharedStrings, hasFormula);
@@ -260,10 +265,12 @@ public sealed class HeaderAndColumnAnalyzer
             : null;
 
     private static (int Start, int End) FindHeaderRows(
-        SortedDictionary<int, List<SheetCell>> rows, SheetBounds bounds, CancellationToken cancellationToken)
+        SortedDictionary<int, List<SheetCell>> rows, SheetBounds bounds, int? headerSearchStartRow,
+        CancellationToken cancellationToken)
     {
-        var searchEnd = Math.Min(bounds.MinRow + 9, bounds.MaxRow);
-        for (var row = bounds.MinRow; row <= searchEnd; row++)
+        var searchStart = Math.Max(bounds.MinRow, headerSearchStartRow ?? bounds.MinRow);
+        var searchEnd = Math.Min(searchStart + 9, bounds.MaxRow);
+        for (var row = searchStart; row <= searchEnd; row++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!rows.TryGetValue(row, out var cells) || IsTitleRow(cells, row)
@@ -286,7 +293,7 @@ public sealed class HeaderAndColumnAnalyzer
                 continue;
             }
 
-            var headerLimit = Math.Min(bounds.MinRow + 5, bounds.MaxRow);
+            var headerLimit = Math.Min(searchStart + 5, bounds.MaxRow);
             return (row, ExtendHeader(rows, row, headerLimit, cells, cancellationToken));
         }
 

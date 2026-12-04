@@ -103,8 +103,12 @@ public class ExcelFormattingRulesTests
     [InlineData("#,##0.00", 0)]
     [InlineData("#,##0.00,", 1)]
     [InlineData("#,##0.00,,", 2)]
+    [InlineData("#,##0,.00", 1)]
+    [InlineData("#,##0,,.00", 2)]
+    [InlineData("#,##0,,", 2)]
     [InlineData("#,##0.00,[Red]", 1)]
     [InlineData("[Red]#,##0.00", 0)]
+    [InlineData("[Red]#,##0,.00", 1)]
     [InlineData("0.00\"元,千\"", 0)]
     [InlineData("0.00\\,", 0)]
     [InlineData("0.00;[Red]#,##0.00", 0)]
@@ -112,6 +116,37 @@ public class ExcelFormattingRulesTests
     {
         Assert.Equal(expected, ExcelFormattingRules.CountUnitScalingCommas(format));
         Assert.Equal(expected > 0, ExcelFormattingRules.HasUnitScalingCommas(format));
+    }
+
+    [Theory]
+    [InlineData(";;;", true)]
+    [InlineData(";", true)]
+    [InlineData(";;", true)]
+    [InlineData("\"\"", true)]
+    [InlineData("[Red];;;", true)]
+    [InlineData("[Red];;;@", true)]
+    [InlineData("", false)]
+    [InlineData("General", false)]
+    [InlineData("0.00", false)]
+    [InlineData("0.00;;;", false)]
+    [InlineData("#,##0.00", false)]
+    [InlineData("0.00%", false)]
+    [InlineData("yyyy-mm-dd", false)]
+    public void 隐藏格式识别_不得把分号空区段当成普通空格式(string format, bool expected)
+    {
+        Assert.Equal(expected, ExcelFormattingRules.IsHiddenNumberFormat(format));
+    }
+
+    [Theory]
+    [InlineData("0.00", true)]
+    [InlineData("#,##0.00", true)]
+    [InlineData("\"元\"", false)]
+    [InlineData("[Red]", false)]
+    [InlineData(";;;", false)]
+    [InlineData("0.00\"元\"", true)]
+    public void 数字占位符识别_应跳过引号和方括号(string format, bool expected)
+    {
+        Assert.Equal(expected, ExcelFormattingRules.ContainsDigitPlaceholder(format));
     }
 
     [Theory]

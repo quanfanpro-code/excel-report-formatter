@@ -92,6 +92,80 @@ public sealed class A4PageLayoutAnalyzerTests
     }
 
     [Fact]
+    public void 已有打印区时重复表头只取区内行且无法安全判定时保留原设置()
+    {
+        var sheet = Worksheet("""
+            <sheetData>
+              <row r="1"><c r="A1" t="str"><v>内部备注一</v></c></row>
+              <row r="5"><c r="A5" t="str"><v>项目</v></c><c r="B5" t="str"><v>金额</v></c></row>
+              <row r="6"><c r="A6" t="str"><v>甲</v></c><c r="B6"><v>100</v></c></row>
+            </sheetData>
+            """);
+        var analysis = new ColumnAnalysisResult(new SheetBounds(1, 6, 1, 2, false), 5, 5,
+            new HashSet<int>(), new Dictionary<int, string>());
+
+        var inside = new A4PageLayoutAnalyzer().Analyze("明细", sheet, [], analysis,
+            existingPrintAreaBounds: new SheetBounds(5, 95, 1, 2, false));
+        Assert.Equal("'明细'!$5:$5", inside.PrintTitlesFormula);
+
+        var outside = new A4PageLayoutAnalyzer().Analyze("明细", sheet, [], analysis,
+            existingPrintAreaBounds: new SheetBounds(6, 95, 1, 2, false));
+        Assert.Null(outside.PrintTitlesFormula);
+
+        // 打印区外前四行即使看起来像表头，也必须从打印区首行重新识别。
+        var misleading = Worksheet("""
+            <sheetData>
+              <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>金额</v></c></row>
+              <row r="2"><c r="A2" t="str"><v>内部备注</v></c></row>
+              <row r="5"><c r="A5" t="str"><v>项目</v></c><c r="B5" t="str"><v>金额</v></c></row>
+              <row r="6"><c r="A6" t="str"><v>甲</v></c><c r="B6"><v>100</v></c></row>
+            </sheetData>
+            """);
+        var wrongHeader = new ColumnAnalysisResult(new SheetBounds(1, 6, 1, 2, false), 1, 1,
+            new HashSet<int>(), new Dictionary<int, string>());
+        var rescanned = new A4PageLayoutAnalyzer().Analyze("明细", misleading, [], wrongHeader,
+            existingPrintAreaBounds: new SheetBounds(5, 95, 1, 2, false));
+        Assert.Equal("'明细'!$5:$5", rescanned.PrintTitlesFormula);
+    }
+
+    [Fact]
+    public void 多个不连续打印区无法安全判定重复表头时不强加()
+    {
+        var sheet = Worksheet("""
+            <sheetData>
+              <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>金额</v></c></row>
+              <row r="2"><c r="A2" t="str"><v>甲</v></c><c r="B2"><v>100</v></c></row>
+            </sheetData>
+            """);
+        var analysis = new ColumnAnalysisResult(new SheetBounds(1, 2, 1, 2, false), 1, 1,
+            new HashSet<int>(), new Dictionary<int, string>());
+
+        var plan = new A4PageLayoutAnalyzer().Analyze("明细", sheet, [], analysis,
+            existingPrintAreas: [new SheetBounds(1, 2, 1, 2, false), new SheetBounds(4, 5, 1, 2, false)]);
+
+        Assert.Null(plan.PrintTitlesFormula);
+    }
+
+    [Fact]
+    public void 打印区整列和整行地址应解析为实际数据范围()
+    {
+        var workbook = XDocument.Parse($"""
+            <workbook xmlns="{OpenXmlPackageHelper.SpreadsheetNs}">
+              <definedNames>
+                <definedName name="_xlnm.Print_Area" localSheetId="0">'明细'!$A:$B</definedName>
+                <definedName name="_xlnm.Print_Area" localSheetId="1">'明细'!$1:$50</definedName>
+              </definedNames>
+            </workbook>
+            """);
+        var used = new SheetBounds(3, 80, 2, 5, false);
+
+        var columns = PrintLayoutRewriter.TryReadExistingPrintAreas(workbook, 0, used);
+        Assert.Equal([new SheetBounds(3, 80, 1, 2, false)], columns);
+
+        var rows = PrintLayoutRewriter.TryReadExistingPrintAreas(workbook, 1, used);
+        Assert.Equal([new SheetBounds(1, 50, 2, 5, false)], rows);
+    }
+    [Fact]
     public void 空表不生成打印名称并使用默认布局()
     {
         var plan = Analyze("<sheetData/>", new SheetBounds(0, 0, 0, 0, true));
