@@ -6,13 +6,14 @@ namespace Excel数值格式批处理器.Core.OpenXml;
 public sealed class ThemeFontRewriter
 {
     private static readonly XNamespace Ns = OpenXmlPackageHelper.DrawingNs;
-    private const string ThemePath = "xl/theme/theme1.xml";
 
     public bool Rewrite(ZipArchive archive, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var workbookPath = OpenXmlPackageHelper.ResolveWorkbookPartPath(archive);
         var themePath = OpenXmlPackageHelper.FindWorkbookRelationshipTarget(archive, "/theme")
-            ?? (archive.GetEntry(ThemePath) is not null ? ThemePath : null);
+            ?? (archive.GetEntry(OpenXmlPackageHelper.CombinePartPath(workbookPath, "theme/theme1.xml")) is not null
+                ? OpenXmlPackageHelper.CombinePartPath(workbookPath, "theme/theme1.xml") : null);
         if (themePath is null)
         {
             return false;

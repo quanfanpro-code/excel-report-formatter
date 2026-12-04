@@ -8,12 +8,9 @@ namespace Excel数值格式批处理器.Core;
 public sealed class ExcelWorkbookFormatter
 {
     private static readonly XNamespace Ns = OpenXmlPackageHelper.SpreadsheetNs;
-    private const string WorkbookPath = "xl/workbook.xml";
-    private const string StylesPath = "xl/styles.xml";
-    private const string SharedStringsPath = "xl/sharedStrings.xml";
 
     public SingleFileFormatResult FormatFile(string sourcePath, string outputPath, ProcessingMode processingModes,
-        BorderUniformMode borderMode, CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         sourcePath = Path.GetFullPath(sourcePath);
@@ -35,7 +32,7 @@ public sealed class ExcelWorkbookFormatter
         OpenXmlPackageHelper.EnsureValidXlsxFile(sourcePath);
         var outputDirectory = Path.GetDirectoryName(outputPath)!;
         Directory.CreateDirectory(outputDirectory);
-        var temp = Path.Combine(outputDirectory, $".{Path.GetFileNameWithoutExtension(outputPath)}.{Guid.NewGuid():N}.tmp.xlsx");
+        var temp = Path.Combine(outputDirectory, $".{Guid.NewGuid():N}.tmp.xlsx");
         var ownsTemp = false;
 
         try
@@ -60,13 +57,13 @@ public sealed class ExcelWorkbookFormatter
 
             cancellationToken.ThrowIfCancellationRequested();
             File.SetAttributes(temp, FileAttributes.Hidden);
-            var (sheets, formatted, borders) = Rewrite(temp, processingModes, borderMode, cancellationToken);
+            var (sheets, formatted, borders, warnings) = Rewrite(temp, processingModes, cancellationToken);
             new WorkbookIntegrityValidator().Validate(sourcePath, temp, cancellationToken);
             File.SetAttributes(temp, FileAttributes.Normal);
             cancellationToken.ThrowIfCancellationRequested();
             File.Move(temp, outputPath, overwrite: false);
             ownsTemp = false;
-            return new SingleFileFormatResult(sourcePath, outputPath, sheets, formatted, borders);
+            return new SingleFileFormatResult(sourcePath, outputPath, sheets, formatted, borders) { Warnings = warnings };
         }
         finally
         {
@@ -78,7 +75,7 @@ public sealed class ExcelWorkbookFormatter
     }
 
     public BatchRunSummary RunBatch(IReadOnlyList<PlannedFileOperation> plan, ProcessingMode processingModes,
-        BorderUniformMode borderMode, IProgress<BatchRunProgress>? progress = null, CancellationToken cancellationToken = default)
+        IProgress<BatchRunProgress>? progress = null, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidateBatchCanonicalPaths(plan);
@@ -110,6 +107,7 @@ public sealed class ExcelWorkbookFormatter
             var formatted = 0;
             var borders = 0;
             var failures = new List<string>();
+            var warnings = new List<string>();
             for (var i = 0; i < plan.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -124,11 +122,16 @@ public sealed class ExcelWorkbookFormatter
                 {
                     try
                     {
-                        var result = FormatFile(operation.SourcePath, operation.OutputPath, processingModes, borderMode, cancellationToken);
+                        var result = FormatFile(operation.SourcePath, operation.OutputPath, processingModes, cancellationToken);
                         successes++;
                         formatted += result.FormattedCellCount;
                         borders += result.BorderTouchedCount;
+                        warnings.AddRange(result.Warnings.Select(warning => $"{result.OutputPath}：{warning}"));
                         message = $"排版完成：{result.OutputPath}";
+                        if (result.Warnings.Count > 0)
+                        {
+                            message += $"；提示：{string.Join("；", result.Warnings)}";
+                        }
                     }
                     catch (Exception exception) when (exception is not OperationCanceledException)
                     {
@@ -140,7 +143,10 @@ public sealed class ExcelWorkbookFormatter
                 progress?.Report(new BatchRunProgress(successes + failures.Count, plan.Count, message));
             }
 
-            return new BatchRunSummary(successes, failures.Count, formatted, borders, failures.AsReadOnly());
+            return new BatchRunSummary(successes, failures.Count, formatted, borders, failures.AsReadOnly())
+            {
+                Warnings = warnings.AsReadOnly()
+            };
         }
         finally
         {
@@ -172,31 +178,41 @@ public sealed class ExcelWorkbookFormatter
         }
     }
 
-    private static (int Sheets, int Formatted, int Borders) Rewrite(string path, ProcessingMode modes,
-        BorderUniformMode borderMode, CancellationToken cancellationToken)
+    private static (int Sheets, int Formatted, int Borders, IReadOnlyList<string> Warnings) Rewrite(string path,
+        ProcessingMode modes, CancellationToken cancellationToken)
     {
         using var archive = ZipFile.Open(path, ZipArchiveMode.Update);
         new ThemeFontRewriter().Rewrite(archive, cancellationToken);
-        var workbook = OpenXmlPackageHelper.LoadXmlEntry(archive, WorkbookPath);
+        var workbookPath = OpenXmlPackageHelper.ResolveWorkbookPartPath(archive);
+        var workbook = OpenXmlPackageHelper.LoadXmlEntry(archive, workbookPath);
         var sheets = OpenXmlPackageHelper.ReadWorksheetParts(archive);
         var stylesPath = OpenXmlPackageHelper.EnsureStylesPart(archive);
         var styles = OpenXmlPackageHelper.LoadXmlEntry(archive, stylesPath);
         var sharedStringsPath = OpenXmlPackageHelper.FindWorkbookRelationshipTarget(archive, "/sharedStrings")
-            ?? (archive.GetEntry(SharedStringsPath) is not null ? SharedStringsPath : null);
+            ?? (archive.GetEntry(OpenXmlPackageHelper.CombinePartPath(workbookPath, "sharedStrings.xml")) is not null
+                ? OpenXmlPackageHelper.CombinePartPath(workbookPath, "sharedStrings.xml") : null);
         var sharedStringsDoc = sharedStringsPath is null ? null
             : OpenXmlPackageHelper.LoadXmlEntry(archive, sharedStringsPath);
         var sharedStrings = StylesheetRewriter.ReadSharedStringValues(sharedStringsDoc?.Root, cancellationToken);
         var styleRewriter = new StylesheetRewriter();
         var styleStats = ExcelFormattingRules.IncludesBorderUniform(modes)
-            ? styleRewriter.RewriteGlobalStyle(styles, sharedStringsDoc, borderMode, cancellationToken)
+            ? styleRewriter.RewriteGlobalStyle(styles, sharedStringsDoc, cancellationToken)
             : styleRewriter.RewriteGlobalStyle(styles, sharedStringsDoc, rewriteBorders: false, cancellationToken);
         StylesheetRewriter.ClearTableBanding(archive, cancellationToken);
 
         var columnAnalyzer = new HeaderAndColumnAnalyzer();
         var numberRewriter = new NumberFormatRewriter();
+        var widthProtector = new ColumnWidthProtector();
         var layoutAnalyzer = new A4PageLayoutAnalyzer();
         var layoutRewriter = new PrintLayoutRewriter();
         var formatNumbers = ExcelFormattingRules.IncludesNumberFormat(modes);
+        var precisionAsDisplayed = OpenXmlPackageHelper.IsPrecisionAsDisplayed(workbook.Root!);
+        var warnings = new List<string>();
+        if (formatNumbers && precisionAsDisplayed)
+        {
+            warnings.Add("该工作簿启用了“以显示精度为准”，已保留原数字格式以防改变公式计算结果。");
+        }
+
         var formatted = 0;
         var loadedWorksheets = new List<(string EntryPath, XDocument Document)>(sheets.Count);
         foreach (var part in sheets)
@@ -207,22 +223,22 @@ public sealed class ExcelWorkbookFormatter
             StylesheetRewriter.StripVisualColorRules(worksheet.Root!, cancellationToken);
             if (part.State != "visible")
             {
-                StylesheetRewriter.RewriteRichText(worksheet.Root!.Elements(Ns + "sheetData")
-                    .Elements(Ns + "row").Elements(Ns + "c").Elements(Ns + "is"), cancellationToken);
+                StylesheetRewriter.RewriteRichText(worksheet.Root!.Descendants(Ns + "is"), cancellationToken);
                 PrintLayoutRewriter.RewriteViews(worksheet.Root!, pageBreakPreview: false, cancellationToken);
                 continue;
             }
 
             EnsureWorkbookView(workbook.Root!, part.LocalSheetIndex);
             var columns = columnAnalyzer.Analyze(worksheet, sharedStrings, cancellationToken);
-            if (formatNumbers)
+            if (formatNumbers && !precisionAsDisplayed)
             {
-                formatted += numberRewriter.RewriteWorksheet(worksheet, styles, columns, cancellationToken);
+                var requiredWidths = new Dictionary<int, double>();
+                formatted += numberRewriter.RewriteWorksheet(worksheet, styles, columns, requiredWidths, cancellationToken);
+                widthProtector.Widen(worksheet, requiredWidths);
             }
             else
             {
-                StylesheetRewriter.RewriteRichText(worksheet.Root!.Elements(Ns + "sheetData")
-                    .Elements(Ns + "row").Elements(Ns + "c").Elements(Ns + "is"), cancellationToken);
+                StylesheetRewriter.RewriteRichText(worksheet.Root!.Descendants(Ns + "is"), cancellationToken);
             }
 
             var existingPrintAreas = PrintLayoutRewriter.TryReadExistingPrintAreas(workbook, part.LocalSheetIndex);
@@ -242,14 +258,14 @@ public sealed class ExcelWorkbookFormatter
 
         cancellationToken.ThrowIfCancellationRequested();
         OpenXmlPackageHelper.SaveXmlEntry(archive, stylesPath, styles);
-        OpenXmlPackageHelper.SaveXmlEntry(archive, WorkbookPath, workbook);
+        OpenXmlPackageHelper.SaveXmlEntry(archive, workbookPath, workbook);
         if (sharedStringsDoc is not null && sharedStringsPath is not null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             OpenXmlPackageHelper.SaveXmlEntry(archive, sharedStringsPath, sharedStringsDoc);
         }
 
-        return (sheets.Count, formatted, styleStats.BordersUpdated);
+        return (sheets.Count, formatted, styleStats.BordersUpdated, warnings.AsReadOnly());
     }
 
     private static void EnsureWorkbookView(XElement workbook, int visibleSheetIndex)

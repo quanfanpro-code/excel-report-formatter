@@ -1,43 +1,58 @@
 """Excel出报告排版器 — 公开综合边界样本实机验收脚本。
 
 用途：
-1. 在系统临时目录中自动生成不含任何涉密数据的 4 张表综合边界工作簿：
-   - 表1（年度对比表）：含数字年份表头 2024/2025、序号、行次、电话费、成本中心代码、附注、
-     彩色底纹与红字、零值、公式、旧自定义纸宽纸高，以及从上级样式继承的换行与缩进；
-   - 表2（各年度支出明细）：含多级合并父表头（各年度支出 -> 2023/2024/2025；分年度统计 -> 笔数/金额）、
-     宽表横向布局、已设置的首页页脚（differentFirst="1"）；
-   - 表3（小整数数据防误吞）：含合并表头“审核金额”下紧跟“材料、12、8、30”小整数数据行，
-     验证不会被误收入表头；
-   - 表4（隐藏测算表）：隐藏工作表含零值，验证同步开启隐藏零值且不写入打印定义名。
+1. 在系统临时目录中自动生成不含任何涉密数据的公开样本：
+   - 主样本 4 张表：数字年份表头、多级合并表头、小整数金额、隐藏测算表；
+   - 边界样本 5 张表：千元单位缩放、窄列金额、条件格式百分比、含逗号表名、已有彩色页眉页脚；
+   - 显示精度样本 1 张表：启用“以显示精度为准”的比例分摊与公式。
 2. 调用仓库内当前编译的 Excel数值格式批处理器.Core 引擎完成排版；
-3. 校验排版后单元格格式、对齐继承、打印设置与隐藏表视图；
-4. 若本机安装了 officecli，执行 OpenXML 结构零错误校验；
-5. 若本机安装了 Microsoft Excel 与 pywin32，使用真实 Excel 只读打开并导出 PDF，
-   核验全部可见表为 A4、隐藏零值、一页宽；若安装 pymupdf，进一步核验 PDF 每页为标准 A4
-   且中文渲染为 SimSun（宋体）、数字与英文渲染为 Times New Roman。
+3. 校验排版后的单元格格式、对齐继承、打印设置、单位缩放、列宽与页眉页脚；
+4. 默认严格模式：缺少 officecli、Microsoft Excel 自动化或 PDF 字体检查依赖时直接以非零退出码失败；
+   仅在显式传入 --allow-skip 时才允许跳过（用于无实机环境的开发自测）。
+5. 使用真实 Excel 只读打开并导出 PDF，核验 A4、无井号、中文字体宋体、西文字体新罗马；
+6. 执行一次发布，确认输出目录包含项目许可和第三方组件许可声明。
 """
 
 from __future__ import annotations
 
+import importlib.util
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
 import openpyxl
-from openpyxl.styles import Border, Font, PatternFill, Side
+from openpyxl.formatting.rule import Rule
+from openpyxl.styles import Font, PatternFill, Border, Side
+from openpyxl.styles.differential import DifferentialStyle
+from openpyxl.styles.numbers import NumberFormat
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CORE_CSPROJ = REPO_ROOT / "Excel数值格式批处理器.Core" / "Excel数值格式批处理器.Core.csproj"
-OUT_DIR = Path(tempfile.gettempdir()) / "excel-report-formatter-verify"
+APP_CSPROJ = REPO_ROOT / "Excel数值格式批处理器.App" / "Excel数值格式批处理器.App.csproj"
+# 每次验收使用独立临时目录，避免上一次真实 Excel 进程尚未完全退出时锁住旧成品。
+OUT_DIR = Path(tempfile.mkdtemp(prefix="excel-report-formatter-verify-"))
 SRC_XLSX = OUT_DIR / "公开综合边界样本_源表.xlsx"
 OUT_XLSX = OUT_DIR / "公开综合边界样本_已排版.xlsx"
 OUT_PDF = OUT_DIR / "公开综合边界样本_已排版.pdf"
+EDGE_SRC = OUT_DIR / "公开边界反例_源表.xlsx"
+EDGE_OUT = OUT_DIR / "公开边界反例_已排版.xlsx"
+EDGE_PDF = OUT_DIR / "公开边界反例_已排版.pdf"
+PRECISION_SRC = OUT_DIR / "公开显示精度_源表.xlsx"
+PRECISION_OUT = OUT_DIR / "公开显示精度_已排版.xlsx"
 
 NS_S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+ALLOW_SKIP = "--allow-skip" in sys.argv[1:]
+_RUNNER_READY = False
+
+
+def fail(message: str) -> None:
+    raise SystemExit(f"FATAL: {message}")
 
 
 def build_public_sample(path: Path) -> None:
@@ -76,7 +91,7 @@ def build_public_sample(path: Path) -> None:
             c.font = Font(name="微软雅黑", color="FF0000" if c_idx == 4 else "000000")
             if r_idx % 2 == 1:
                 c.fill = zebra_fill
-    # 增加一个文字型百分号单元格（存储 12.35，格式 0.00"%"，排版后不得被放大 100 倍成 1235.00%）
+    # 文字型百分号单元格（存储 12.35，格式 0.00"%"，排版后不得被放大 100 倍成 1235.00%）
     ws1["I3"] = "利润率"
     ws1["I3"].fill = blue_fill
     ws1["I3"].font = Font(name="微软雅黑", bold=True, color="FFFFFF")
@@ -142,7 +157,82 @@ def build_public_sample(path: Path) -> None:
     os.replace(patched, path)
 
 
-def run_core_formatter(src: Path, dst: Path) -> None:
+def build_edge_sample(path: Path) -> None:
+    wb = openpyxl.Workbook()
+
+    # 表 1：千元单位缩放
+    ws1 = wb.active
+    ws1.title = "千元缩放"
+    ws1["A1"], ws1["B1"] = "支出金额（千元）", "备注"
+    ws1["A2"], ws1["B2"] = 1234567.89, "保持千元口径"
+    ws1["A2"].number_format = "#,##0.00,"
+    ws1.column_dimensions["A"].width = 18
+
+    # 表 2：窄列金额
+    ws2 = wb.create_sheet("窄列金额")
+    ws2["A1"], ws2["B1"] = "项目", "金额"
+    ws2["A2"], ws2["B2"] = "甲", 999999
+    ws2.column_dimensions["B"].width = 8
+
+    # 表 3：条件格式百分比
+    ws3 = wb.create_sheet("完成率")
+    ws3["A1"], ws3["B1"] = "项目", "完成率"
+    ws3["A2"], ws3["B2"] = "甲", 0.125
+    ws3["A3"], ws3["B3"] = "乙", 0.175
+    ws3.column_dimensions["B"].width = 15
+    red_percent = DifferentialStyle(
+        font=Font(color="FF0000"),
+        numFmt=NumberFormat(numFmtId=201, formatCode="[Red]0.00%"),
+    )
+    ws3.conditional_formatting.add("B2:B3", Rule(type="expression", formula=["TRUE"], dxf=red_percent))
+
+    # 表 4：含逗号的表名与窄打印区
+    ws4 = wb.create_sheet("预算,结余")
+    ws4["A1"], ws4["B1"] = "项目", "金额"
+    ws4["A2"], ws4["B2"] = "甲", 85
+    ws4["Z2"] = "内部备注"
+    ws4.print_area = "A1:B2"
+
+    # 表 5：已有彩色页眉页脚
+    ws5 = wb.create_sheet("现有页眉")
+    ws5["A1"], ws5["B1"] = "项目", "金额"
+    ws5["A2"], ws5["B2"] = "设备", 12
+    ws5.oddHeader.center.text = '&"Calibri"&KFF0000报告ABC123'
+    ws5.oddFooter.center.text = '&"Calibri"&K0000FF复核ABC123'
+
+    wb.save(path)
+
+
+def build_precision_sample(path: Path) -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "比例分摊"
+    ws["A1"], ws["B1"], ws["C1"], ws["D1"] = "项目", "比例", "比例合计", "预算分摊金额"
+    ws["A2"], ws["B2"] = "甲", 0.0049
+    ws["A3"], ws["B3"] = "乙", 0.0049
+    ws["C2"] = "=SUM(B2:B3)"
+    ws["D2"] = "=C2*100000000"
+    ws["B2"].number_format = "0.0000"
+    ws["B3"].number_format = "0.0000"
+    ws["C2"].number_format = "0.0000"
+    wb.calculation.fullCalcOnLoad = True
+    wb.save(path)
+
+    patched = path.with_suffix(".patched.xlsx")
+    with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(patched, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/workbook.xml":
+                s = data.decode("utf-8")
+                if "fullPrecision" not in s:
+                    s = re.sub(r"<calcPr([^>]*)/>", r'<calcPr\1 fullPrecision="0"/>', s, count=1)
+                data = s.encode("utf-8")
+            zout.writestr(item, data)
+    os.replace(patched, path)
+
+
+def ensure_runner() -> Path:
+    global _RUNNER_READY
     runner_dir = OUT_DIR / "runner"
     runner_dir.mkdir(parents=True, exist_ok=True)
     csproj = runner_dir / "Runner.csproj"
@@ -167,22 +257,32 @@ def run_core_formatter(src: Path, dst: Path) -> None:
 var sw = System.Diagnostics.Stopwatch.StartNew();
 var result = new ExcelWorkbookFormatter().FormatFile(
     args[0], args[1],
-    ProcessingMode.NumberFormat | ProcessingMode.BorderUniform,
-    BorderUniformMode.ExistingBordersOnly);
+    ProcessingMode.NumberFormat | ProcessingMode.BorderUniform);
 sw.Stop();
-Console.WriteLine($"FORMAT_OK elapsedMs={sw.ElapsedMilliseconds} sheets={result.SheetCount} formattedCells={result.FormattedCellCount} bordersTouched={result.BorderTouchedCount}");
+Console.WriteLine($"FORMAT_OK elapsedMs={sw.ElapsedMilliseconds} sheets={result.SheetCount} formattedCells={result.FormattedCellCount} bordersTouched={result.BorderTouchedCount} warnings={result.Warnings.Count}");
+foreach (var warning in result.Warnings) Console.WriteLine($"WARNING {warning}");
 """,
         encoding="utf-8",
     )
+    if not _RUNNER_READY:
+        subprocess.run(["dotnet", "build", str(csproj), "-v", "q"], capture_output=True, text=True, check=True)
+        _RUNNER_READY = True
+    return csproj
+
+
+def run_core_formatter(src: Path, dst: Path) -> str:
+    csproj = ensure_runner()
     if dst.exists():
         dst.unlink()
     proc = subprocess.run(
-        ["dotnet", "run", "--project", str(csproj), "--", str(src), str(dst)],
+        ["dotnet", "run", "--no-build", "--project", str(csproj), "--", str(src), str(dst)],
         capture_output=True,
         text=True,
         check=True,
     )
-    print(proc.stdout.strip())
+    output = proc.stdout.strip()
+    print(output)
+    return output
 
 
 def verify_xml_and_cells(path: Path) -> None:
@@ -241,14 +341,80 @@ def verify_xml_and_cells(path: Path) -> None:
     print("CELL_AND_XML_CHECKS=PASS")
 
 
+def verify_edge_sample(path: Path) -> None:
+    wb = openpyxl.load_workbook(path, data_only=False)
+
+    scaling = wb["千元缩放"]
+    assert scaling["A2"].number_format == "#,##0.00,", f"千元缩放格式被改写: {scaling['A2'].number_format}"
+    assert scaling["A2"].alignment.horizontal == "right"
+
+    narrow = wb["窄列金额"]
+    assert narrow["B2"].number_format == "#,##0.00;-#,##0.00", f"窄列金额未格式化: {narrow['B2'].number_format}"
+    assert narrow.column_dimensions["B"].width is not None and narrow.column_dimensions["B"].width >= 11.5, (
+        f"窄列未安全拓宽: {narrow.column_dimensions['B'].width}"
+    )
+
+    comma = wb["预算,结余"]
+    assert comma["B2"].number_format == "#,##0.00;-#,##0.00"
+
+    with zipfile.ZipFile(path, "r") as z:
+        styles = ET.fromstring(z.read("xl/styles.xml"))
+        dxf_codes = [
+            node.attrib.get("formatCode", "")
+            for node in styles.findall(f".//{{{NS_S}}}dxfs/{{{NS_S}}}dxf/{{{NS_S}}}numFmt")
+        ]
+        assert "0.00%" in dxf_codes, f"条件格式百分比语义丢失: {dxf_codes}"
+        assert all("[Red]" not in code and "[Blue]" not in code for code in dxf_codes), f"条件格式颜色未剥离: {dxf_codes}"
+
+        sheet4 = ET.fromstring(z.read("xl/worksheets/sheet4.xml"))
+        page_setup = sheet4.find(f"{{{NS_S}}}pageSetup")
+        assert page_setup is not None and page_setup.attrib.get("orientation") == "portrait", (
+            f"含逗号表名的窄打印区方向误判: {page_setup.attrib if page_setup is not None else None}"
+        )
+
+        workbook = ET.fromstring(z.read("xl/workbook.xml"))
+        names = {
+            (dn.attrib.get("name"), dn.attrib.get("localSheetId")): dn.text
+            for dn in workbook.findall(f".//{{{NS_S}}}definedName")
+        }
+        assert names.get(("_xlnm.Print_Area", "3")) == "'预算,结余'!$A$1:$B$2", (
+            f"Print_Area 被破坏: {names.get(('_xlnm.Print_Area', '3'))}"
+        )
+        assert names.get(("_xlnm.Print_Titles", "3")) == "'预算,结余'!$1:$1", (
+            f"Print_Titles 未生成: {names.get(('_xlnm.Print_Titles', '3'))}"
+        )
+
+        header_footer = ET.fromstring(z.read("xl/worksheets/sheet5.xml")).find(f"{{{NS_S}}}headerFooter")
+        header = header_footer.find(f"{{{NS_S}}}oddHeader").text or ""
+        footer = header_footer.find(f"{{{NS_S}}}oddFooter").text or ""
+        assert "报告ABC123" in header and "复核ABC123" in footer, f"页眉页脚文字丢失: {header!r} {footer!r}"
+        assert "&K" not in header + footer, f"页眉页脚颜色未清除: {header!r} {footer!r}"
+        assert "Times New Roman" in header and "Times New Roman" in footer, f"页眉页脚字体未统一: {header!r} {footer!r}"
+        assert "Calibri" not in header + footer, f"页眉页脚残留旧字体: {header!r} {footer!r}"
+
+    print("EDGE_XML_CHECKS=PASS")
+
+
+def verify_precision_sample(path: Path, formatted_stdout: str) -> None:
+    wb = openpyxl.load_workbook(path, data_only=False)
+    ws = wb["比例分摊"]
+    for coord in ("B2", "B3", "C2"):
+        assert ws[coord].number_format == "0.0000", f"显示精度工作簿的数字格式被改写: {coord}={ws[coord].number_format}"
+    assert ws["D2"].number_format == "General", f"显示精度工作簿的公式格式被改写: {ws['D2'].number_format}"
+    assert "warnings=1" in formatted_stdout, f"未记录显示精度保护提示: {formatted_stdout}"
+    print("PRECISION_XML_CHECKS=PASS")
+
+
 def verify_officecli(path: Path) -> None:
     exe = shutil.which("officecli")
     if not exe:
-        print("OFFICECLI_VALIDATE=SKIPPED (not on PATH)")
-        return
+        if ALLOW_SKIP:
+            print("OFFICECLI_VALIDATE=SKIPPED (--allow-skip)")
+            return
+        fail("正式验收要求 officecli 在 PATH 中，但未找到；如仅做开发自测请显式传入 --allow-skip")
     proc = subprocess.run([exe, "validate", str(path)], capture_output=True, text=True)
-    print(f"OFFICECLI_VALIDATE (exit={proc.returncode}): {proc.stdout.strip()} {proc.stderr.strip()}".strip())
-    assert proc.returncode == 0, "officecli validate 未通过"
+    print(f"OFFICECLI_VALIDATE {path.name} (exit={proc.returncode}): {proc.stdout.strip()} {proc.stderr.strip()}".strip())
+    assert proc.returncode == 0, f"officecli validate 未通过：{path.name}"
 
 
 def collect_char_fonts(spans: list[tuple[str, str]]) -> tuple[set[str], set[str]]:
@@ -271,13 +437,43 @@ def verify_font_checker_catches_mixed_simsun() -> None:
     assert "SimSun" in latin, "逐字符字体校验未能捕获混排 SimSun 拉丁字符反例"
 
 
+def require_python_dependency(module_name: str, purpose: str) -> bool:
+    if importlib.util.find_spec(module_name) is not None:
+        return True
+    if ALLOW_SKIP:
+        print(f"{purpose}=SKIPPED (--allow-skip)")
+        return False
+    fail(f"正式验收要求 {purpose}，但缺少 {module_name}；如仅做开发自测请显式传入 --allow-skip")
+    return False
+
+
+def export_pdf_via_excel(xlsx_path: Path, pdf_path: Path) -> None:
+    import win32com.client  # type: ignore
+
+    excel = win32com.client.DispatchEx("Excel.Application")
+    excel.Visible = False
+    excel.DisplayAlerts = False
+    try:
+        wb = excel.Workbooks.Open(str(xlsx_path), ReadOnly=True)
+        try:
+            if pdf_path.exists():
+                pdf_path.unlink()
+            wb.ExportAsFixedFormat(0, str(pdf_path))
+        finally:
+            wb.Close(SaveChanges=False)
+    finally:
+        excel.Quit()
+
+
 def verify_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
     verify_font_checker_catches_mixed_simsun()
-    try:
-        import win32com.client  # type: ignore
-    except ImportError:
-        print("EXCEL_COM_CHECK=SKIPPED (pywin32 not installed)")
+    if not require_python_dependency("win32com.client", "EXCEL_COM_CHECK"):
         return
+    if not require_python_dependency("pymupdf", "PDF_FONT_A4_CHECK"):
+        return
+
+    import win32com.client  # type: ignore
+    import pymupdf  # type: ignore
 
     excel = win32com.client.DispatchEx("Excel.Application")
     excel.Visible = False
@@ -306,12 +502,6 @@ def verify_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
         excel.Quit()
     print(f"EXCEL_COM_CHECK=PASS (visible_sheets={visible})")
 
-    try:
-        import pymupdf  # type: ignore
-    except ImportError:
-        print("PDF_FONT_A4_CHECK=SKIPPED (pymupdf not installed)")
-        return
-
     doc = pymupdf.open(str(pdf_path))
     all_spans: list[tuple[str, str]] = []
     for idx, page in enumerate(doc, 1):
@@ -327,18 +517,117 @@ def verify_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
     doc.close()
     cjk_fonts, latin_fonts = collect_char_fonts(all_spans)
     print(f"PDF_FONT_A4_CHECK=PASS pages={pages} cjk_fonts={sorted(cjk_fonts)} latin_fonts={sorted(latin_fonts)}")
+    assert cjk_fonts, "PDF 未提取到任何中文字体"
+    assert latin_fonts, "PDF 未提取到任何数字或英文字体"
     assert cjk_fonts == {"SimSun"}, f"中文渲染字体非纯宋体: {cjk_fonts}"
     assert all("TimesNewRoman" in f for f in latin_fonts), f"数字/英文渲染字体非新罗马: {latin_fonts}"
+
+
+def verify_edge_excel_and_pdf(xlsx_path: Path, pdf_path: Path) -> None:
+    if not require_python_dependency("win32com.client", "EDGE_EXCEL_COM_CHECK"):
+        return
+    if not require_python_dependency("pymupdf", "EDGE_PDF_CHECK"):
+        return
+
+    import win32com.client  # type: ignore
+    import pymupdf  # type: ignore
+
+    excel = win32com.client.DispatchEx("Excel.Application")
+    excel.Visible = False
+    excel.DisplayAlerts = False
+    try:
+        wb = excel.Workbooks.Open(str(xlsx_path), ReadOnly=True)
+        try:
+            assert wb.Worksheets("千元缩放").Range("A2").Text.strip() == "1,234.57", (
+                f"千元缩放显示异常: {wb.Worksheets('千元缩放').Range('A2').Text!r}"
+            )
+            narrow_text = wb.Worksheets("窄列金额").Range("B2").Text.strip()
+            assert "#" not in narrow_text and narrow_text == "999,999.00", f"窄列金额显示异常: {narrow_text!r}"
+            assert wb.Worksheets("完成率").Range("B2").Text.strip() == "12.50%", (
+                f"条件格式百分比显示异常: {wb.Worksheets('完成率').Range('B2').Text!r}"
+            )
+            assert int(wb.Worksheets("预算,结余").PageSetup.Orientation) == 1, "含逗号表名的窄表未保持竖向 A4"
+            if pdf_path.exists():
+                pdf_path.unlink()
+            wb.ExportAsFixedFormat(0, str(pdf_path))
+        finally:
+            wb.Close(SaveChanges=False)
+    finally:
+        excel.Quit()
+    print("EDGE_EXCEL_COM_CHECK=PASS")
+
+    doc = pymupdf.open(str(pdf_path))
+    text = "\n".join(page.get_text() for page in doc)
+    doc.close()
+    assert "###" not in text, "边界样本 PDF 仍出现井号"
+    assert "999,999" in text.replace(" ", ""), f"PDF 未找到窄列金额文本: {text[:500]!r}"
+    print("EDGE_PDF_CHECK=PASS")
+
+
+def verify_precision_excel(xlsx_path: Path) -> None:
+    if not require_python_dependency("win32com.client", "PRECISION_EXCEL_CHECK"):
+        return
+
+    import win32com.client  # type: ignore
+
+    excel = win32com.client.DispatchEx("Excel.Application")
+    excel.Visible = False
+    excel.DisplayAlerts = False
+    try:
+        wb = excel.Workbooks.Open(str(xlsx_path), ReadOnly=True)
+        try:
+            excel.CalculateFull()
+            ws = wb.Worksheets("比例分摊")
+            combined = float(ws.Range("C2").Value)
+            allocated = float(ws.Range("D2").Value)
+            assert abs(combined - 0.0098) < 1e-9, f"比例合计被按显示精度截断: {combined}"
+            assert abs(allocated - 980000) < 0.5, f"公式重算结果被改变: {allocated}"
+        finally:
+            wb.Close(SaveChanges=False)
+    finally:
+        excel.Quit()
+    print("PRECISION_EXCEL_CHECK=PASS")
+
+
+def verify_publish_licenses() -> None:
+    publish_dir = OUT_DIR / "publish"
+    if publish_dir.exists():
+        shutil.rmtree(publish_dir)
+    proc = subprocess.run(
+        ["dotnet", "publish", str(APP_CSPROJ), "-c", "Release", "-o", str(publish_dir)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for name in ("LICENSE", "THIRD-PARTY-LICENSES.txt"):
+        target = publish_dir / name
+        assert target.exists(), f"发布目录缺少 {name}: {publish_dir}"
+    print("PUBLISH_LICENSE_CHECK=PASS")
 
 
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     build_public_sample(SRC_XLSX)
+    build_edge_sample(EDGE_SRC)
+    build_precision_sample(PRECISION_SRC)
+
     run_core_formatter(SRC_XLSX, OUT_XLSX)
+    edge_stdout = run_core_formatter(EDGE_SRC, EDGE_OUT)
+    precision_stdout = run_core_formatter(PRECISION_SRC, PRECISION_OUT)
+
     verify_xml_and_cells(OUT_XLSX)
-    verify_officecli(OUT_XLSX)
+    verify_edge_sample(EDGE_OUT)
+    verify_precision_sample(PRECISION_OUT, precision_stdout)
+
+    for output in (OUT_XLSX, EDGE_OUT, PRECISION_OUT):
+        verify_officecli(output)
+
     verify_excel_and_pdf(OUT_XLSX, OUT_PDF)
+    verify_edge_excel_and_pdf(EDGE_OUT, EDGE_PDF)
+    verify_precision_excel(PRECISION_OUT)
+    verify_publish_licenses()
     print(f"ARTIFACTS_DIR={OUT_DIR}")
+    print("ALL_CHECKS=PASS")
 
 
 if __name__ == "__main__":

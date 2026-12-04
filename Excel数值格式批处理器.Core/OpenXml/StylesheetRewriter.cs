@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
 namespace Excel数值格式批处理器.Core.OpenXml;
@@ -12,10 +13,14 @@ public sealed class StylesheetRewriter
         "rFont charset family b i strike outline shadow condense extend color sz u vertAlign scheme"
             .Split(' ').Select(Ns.GetName).ToArray();
 
+    private static readonly Regex NumberFormatColorToken = new(
+        """\[(?:black|blue|cyan|green|magenta|red|white|yellow|color\d{1,2}|黑色|蓝色|青色|绿色|洋红色?|红色|白色|黄色|颜色\d{1,2})\]""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     public StylesheetRewriteStats RewriteGlobalStyle(XDocument stylesDoc, XDocument? sharedStringsDoc,
-        BorderUniformMode borderMode, CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default)
     {
-        // 出报告只统一已有边框，两个历史选项都不增加新边。
+        // 出报告只统一已有边框，不新增任何边线。
         return RewriteGlobalStyle(stylesDoc, sharedStringsDoc, rewriteBorders: true, cancellationToken);
     }
 
@@ -80,7 +85,20 @@ public sealed class StylesheetRewriter
         {
             cancellationToken.ThrowIfCancellationRequested();
             dxf.Elements(Ns + "fill").Remove();
-            dxf.Elements(Ns + "numFmt").Remove();
+            foreach (var numberFormat in dxf.Elements(Ns + "numFmt").ToList())
+            {
+                // 只剥离颜色标签，保留百分比、日期、单位缩放等有效数字语义。
+                var cleaned = NumberFormatColorToken.Replace((string?)numberFormat.Attribute("formatCode") ?? "", "");
+                if (cleaned.Trim().Length == 0
+                    || (!ContainsDigitPlaceholder(cleaned) && !ExcelFormattingRules.IsDateNumberFormat(cleaned)))
+                {
+                    numberFormat.Remove();
+                    continue;
+                }
+
+                numberFormat.SetAttributeValue("formatCode", cleaned);
+            }
+
             if (dxf.Element(Ns + "font") is { } font)
             {
                 RewriteFont(font);
@@ -220,4 +238,32 @@ public sealed class StylesheetRewriter
 
     private static XElement FontName(string name) => new(Ns + name, new XAttribute("val", ExcelFormattingRules.GetTargetWesternFontName()));
     private static XElement BlackColor() => new(Ns + "color", new XAttribute("rgb", ExcelFormattingRules.GetPureBlackHex()));
+
+    private static bool ContainsDigitPlaceholder(string formatCode)
+    {
+        for (var i = 0; i < formatCode.Length; i++)
+        {
+            var character = formatCode[i];
+            if (character == '\\')
+            {
+                i++;
+            }
+            else if (character == '"')
+            {
+                var end = formatCode.IndexOf('"', i + 1);
+                i = end < 0 ? formatCode.Length : end;
+            }
+            else if (character == '[')
+            {
+                var end = formatCode.IndexOf(']', i + 1);
+                i = end < 0 ? formatCode.Length : end;
+            }
+            else if (character is '0' or '#' or '?')
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }

@@ -25,4 +25,9 @@
     <PackageReference Include="WPF-UI" Version="4.2.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="..\LICENSE" CopyToOutputDirectory="PreserveNewest" Link="LICENSE" />
+    <None Include="..\THIRD-PARTY-LICENSES.txt" CopyToOutputDirectory="PreserveNewest" Link="THIRD-PARTY-LICENSES.txt" />
+  </ItemGroup>
+
 </Project>

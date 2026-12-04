@@ -24,7 +24,7 @@ public sealed class WorkbookIntegrityValidator
         {
             using var source = ZipFile.OpenRead(sourcePath);
             using var output = ZipFile.OpenRead(outputPath);
-            var (sourceBook, _, sourceStrings) = ReadWorkbook(source, requireStyles: false, cancellationToken);
+            var (sourceBook, sourceStyles, sourceStrings) = ReadWorkbook(source, requireStyles: false, cancellationToken);
             var (outputBook, outputStyles, outputStrings) = ReadWorkbook(output, requireStyles: true, cancellationToken);
             var sourceSheets = OpenXmlPackageHelper.ReadWorksheetParts(source);
             var outputSheets = OpenXmlPackageHelper.ReadWorksheetParts(output);
@@ -34,13 +34,18 @@ public sealed class WorkbookIntegrityValidator
                 throw new InvalidOperationException("工作表清单、顺序、标识或状态与源工作簿不一致。");
             }
 
-            var styleCount = ValidateStyles(outputStyles!, cancellationToken);
+            ValidateWorkbookStructure(outputBook);
+            var (styleCount, dxfCount) = ValidateStyles(outputStyles!, cancellationToken);
+            ValidateTableDxfReferences(output, dxfCount);
+            var precisionAsDisplayed = OpenXmlPackageHelper.IsPrecisionAsDisplayed(outputBook)
+                || OpenXmlPackageHelper.IsPrecisionAsDisplayed(sourceBook);
             foreach (var sheet in sourceSheets)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var sourceSheet = ReadRoot(source, sheet.EntryPath, Ns + "worksheet");
                 var outputSheet = ReadRoot(output, sheet.EntryPath, Ns + "worksheet");
                 ValidateWorksheetStructure(sheet.Name, outputSheet);
+                ValidateStyleReferences(sheet.Name, outputSheet, styleCount, dxfCount);
                 if (!ReadMergeReferences(sourceSheet).SequenceEqual(ReadMergeReferences(outputSheet), StringComparer.Ordinal))
                 {
                     throw new InvalidOperationException($"工作表“{sheet.Name}”的合并单元格与源工作簿不一致。");
@@ -48,6 +53,10 @@ public sealed class WorkbookIntegrityValidator
 
                 CompareCells(sheet.Name, ReadCells(sourceSheet, sourceStrings, null, cancellationToken),
                     ReadCells(outputSheet, outputStrings, styleCount, cancellationToken));
+                if (precisionAsDisplayed)
+                {
+                    ValidatePrecisionPreserved(sheet.Name, sourceSheet, sourceStyles, outputSheet, outputStyles!);
+                }
             }
         }
         catch (Exception exception) when (exception is XmlException or InvalidDataException or FormatException or OverflowException)
@@ -65,11 +74,18 @@ public sealed class WorkbookIntegrityValidator
     {
         ReadRoot(archive, "[Content_Types].xml", XName.Get("Types", "http://schemas.openxmlformats.org/package/2006/content-types"));
         ReadRoot(archive, "_rels/.rels", OpenXmlPackageHelper.PackageRelNs + "Relationships");
-        ReadRoot(archive, "xl/_rels/workbook.xml.rels", OpenXmlPackageHelper.PackageRelNs + "Relationships");
+        var workbookPath = OpenXmlPackageHelper.ResolveWorkbookPartPath(archive);
+        var workbookRelsPath = OpenXmlPackageHelper.GetPartRelsPath(workbookPath);
+        if (archive.GetEntry(workbookRelsPath) is not null)
+        {
+            ReadRoot(archive, workbookRelsPath, OpenXmlPackageHelper.PackageRelNs + "Relationships");
+        }
+
         cancellationToken.ThrowIfCancellationRequested();
 
         var stylesPath = OpenXmlPackageHelper.FindWorkbookRelationshipTarget(archive, "/styles")
-            ?? (archive.GetEntry("xl/styles.xml") is not null ? "xl/styles.xml" : null);
+            ?? (archive.GetEntry(OpenXmlPackageHelper.CombinePartPath(workbookPath, "styles.xml")) is not null
+                ? OpenXmlPackageHelper.CombinePartPath(workbookPath, "styles.xml") : null);
         var styles = stylesPath is not null
             ? ReadRoot(archive, stylesPath, Ns + "styleSheet")
             : requireStyles
@@ -77,18 +93,117 @@ public sealed class WorkbookIntegrityValidator
                 : null;
 
         var sharedStringsPath = OpenXmlPackageHelper.FindWorkbookRelationshipTarget(archive, "/sharedStrings")
-            ?? (archive.GetEntry("xl/sharedStrings.xml") is not null ? "xl/sharedStrings.xml" : null);
+            ?? (archive.GetEntry(OpenXmlPackageHelper.CombinePartPath(workbookPath, "sharedStrings.xml")) is not null
+                ? OpenXmlPackageHelper.CombinePartPath(workbookPath, "sharedStrings.xml") : null);
         var strings = sharedStringsPath is null ? null : ReadRoot(archive, sharedStringsPath, Ns + "sst");
 
         var themePath = OpenXmlPackageHelper.FindWorkbookRelationshipTarget(archive, "/theme")
-            ?? (archive.GetEntry("xl/theme/theme1.xml") is not null ? "xl/theme/theme1.xml" : null);
+            ?? (archive.GetEntry(OpenXmlPackageHelper.CombinePartPath(workbookPath, "theme/theme1.xml")) is not null
+                ? OpenXmlPackageHelper.CombinePartPath(workbookPath, "theme/theme1.xml") : null);
         if (themePath is not null)
         {
             ReadRoot(archive, themePath, OpenXmlPackageHelper.DrawingNs + "theme");
         }
 
-        return (ReadRoot(archive, "xl/workbook.xml", Ns + "workbook"), styles,
+        return (ReadRoot(archive, workbookPath, Ns + "workbook"), styles,
             StylesheetRewriter.ReadSharedStringValues(strings, cancellationToken));
+    }
+
+    private static void ValidateWorkbookStructure(XElement workbook)
+    {
+        var seenSingletons = new HashSet<XName>();
+        var lastOrderIndex = -1;
+        var hasDirectDefinedNames = false;
+        var alternateDefinedNames = 0;
+        foreach (var child in workbook.Elements())
+        {
+            if (child.Name == McNs + "AlternateContent")
+            {
+                var containsDefinedNames = false;
+                foreach (var branch in child.Elements())
+                {
+                    if (branch.Name != McNs + "Choice" && branch.Name != McNs + "Fallback")
+                    {
+                        continue;
+                    }
+
+                    var branchSingletons = new HashSet<XName>();
+                    var branchOrderIndex = -1;
+                    foreach (var inner in branch.Elements())
+                    {
+                        var innerOrderIndex = OpenXmlPackageHelper.GetWorkbookElementOrderIndex(inner.Name);
+                        if (innerOrderIndex >= 0)
+                        {
+                            if (innerOrderIndex < branchOrderIndex)
+                            {
+                                throw new InvalidOperationException(
+                                    $"工作簿兼容分支节点顺序不符合 OpenXML 规范：{inner.Name.LocalName}。");
+                            }
+
+                            branchOrderIndex = innerOrderIndex;
+                            if (!branchSingletons.Add(inner.Name))
+                            {
+                                throw new InvalidOperationException($"工作簿兼容分支内存在重复的结构节点：{inner.Name.LocalName}。");
+                            }
+                        }
+
+                        if (inner.Name == Ns + "definedNames")
+                        {
+                            containsDefinedNames = true;
+                        }
+                    }
+                }
+
+                if (containsDefinedNames)
+                {
+                    alternateDefinedNames++;
+                }
+
+                var (altMin, altMax) = OpenXmlPackageHelper.GetWorkbookElementOrderSpan(child);
+                if (altMax >= 0)
+                {
+                    if (altMin < lastOrderIndex)
+                    {
+                        throw new InvalidOperationException("工作簿兼容分支节点顺序不符合 OpenXML 规范。");
+                    }
+
+                    lastOrderIndex = Math.Max(lastOrderIndex, altMax);
+                }
+
+                continue;
+            }
+
+            if (OpenXmlPackageHelper.GetWorkbookElementOrderIndex(child.Name) >= 0 && !seenSingletons.Add(child.Name))
+            {
+                throw new InvalidOperationException($"工作簿存在重复的结构节点：{child.Name.LocalName}。");
+            }
+
+            if (child.Name == Ns + "definedNames")
+            {
+                hasDirectDefinedNames = true;
+            }
+
+            var orderIndex = OpenXmlPackageHelper.GetWorkbookElementOrderIndex(child.Name);
+            if (orderIndex >= 0)
+            {
+                if (orderIndex < lastOrderIndex)
+                {
+                    throw new InvalidOperationException($"工作簿节点顺序不符合 OpenXML 规范：{child.Name.LocalName}。");
+                }
+
+                lastOrderIndex = orderIndex;
+            }
+        }
+
+        if (hasDirectDefinedNames && alternateDefinedNames > 0)
+        {
+            throw new InvalidOperationException("工作簿根节点与兼容分支同时存在定义名容器，展开后会出现重复的 definedNames。");
+        }
+
+        if (alternateDefinedNames > 1)
+        {
+            throw new InvalidOperationException("工作簿多个兼容分支同时定义了定义名容器，展开后会出现重复的 definedNames。");
+        }
     }
 
     private static void ValidateWorksheetStructure(string sheetName, XElement sheet)
@@ -178,7 +293,7 @@ public sealed class WorkbookIntegrityValidator
         }
     }
 
-    private static int ValidateStyles(XElement styles, CancellationToken cancellationToken)
+    private static (int CellStyles, int Dxfs) ValidateStyles(XElement styles, CancellationToken cancellationToken)
     {
         var fontCount = styles.Elements(Ns + "fonts").Elements(Ns + "font").Count();
         var fillCount = styles.Elements(Ns + "fills").Elements(Ns + "fill").Count();
@@ -209,21 +324,155 @@ public sealed class WorkbookIntegrityValidator
             throw new InvalidOperationException($"成品单元格样式数量（{cellStyleCount}）超过 Excel 上限（{MaxExcelCellFormats}）。");
         }
 
-        return cellStyleCount;
+        return (cellStyleCount, styles.Elements(Ns + "dxfs").Elements(Ns + "dxf").Count());
+    }
+
+    private static void ValidateStyleReferences(string sheetName, XElement sheet, int cellStyleCount, int dxfCount)
+    {
+        foreach (var cell in sheet.Descendants(Ns + "c"))
+        {
+            CheckStyleIndex(cell, "s", cellStyleCount,
+                $"工作表“{sheetName}”的单元格 {OpenXmlPackageHelper.IndexToColumnName(CellColumn(cell))}{CellRow(cell)} 样式索引");
+        }
+
+        foreach (var row in sheet.Descendants(Ns + "row"))
+        {
+            CheckStyleIndex(row, "s", cellStyleCount, $"工作表“{sheetName}”的行样式索引");
+        }
+
+        foreach (var col in sheet.Descendants(Ns + "col"))
+        {
+            CheckStyleIndex(col, "style", cellStyleCount, $"工作表“{sheetName}”的列样式索引");
+        }
+
+        foreach (var rule in sheet.Descendants(Ns + "cfRule"))
+        {
+            if ((int?)rule.Attribute("dxfId") is { } dxfId && (dxfId < 0 || dxfId >= dxfCount))
+            {
+                throw new InvalidOperationException(
+                    $"工作表“{sheetName}”的条件格式 dxfId={dxfId} 超出成品 {dxfCount} 项差异样式的范围。");
+            }
+        }
+    }
+
+    private static void ValidateTableDxfReferences(ZipArchive archive, int dxfCount)
+    {
+        foreach (var entry in archive.Entries
+                     .Where(e => e.FullName.StartsWith("xl/tables/", StringComparison.OrdinalIgnoreCase)
+                         && e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)))
+        {
+            foreach (var element in OpenXmlPackageHelper.LoadXmlEntry(archive, entry.FullName).Descendants()
+                         .Where(node => node.Attribute("dxfId") is not null))
+            {
+                var dxfId = (int)element.Attribute("dxfId")!;
+                if (dxfId < 0 || dxfId >= dxfCount)
+                {
+                    throw new InvalidOperationException(
+                        $"表格部件 {entry.FullName} 的差异样式 dxfId={dxfId} 超出成品 {dxfCount} 项范围。");
+                }
+            }
+        }
+    }
+
+    private static int CellColumn(XElement cell) =>
+        (string?)cell.Attribute("r") is { } address ? OpenXmlPackageHelper.ParseCellReference(address).Column : 0;
+
+    private static int CellRow(XElement cell) =>
+        (string?)cell.Attribute("r") is { } address ? OpenXmlPackageHelper.ParseCellReference(address).Row : 0;
+
+    private static void ValidatePrecisionPreserved(string sheetName, XElement sourceSheet, XElement? sourceStyles,
+        XElement outputSheet, XElement outputStyles)
+    {
+        var sourceFormats = ReadNumericNumberFormats(sourceSheet, sourceStyles);
+        var outputFormats = ReadNumericNumberFormats(outputSheet, outputStyles);
+        foreach (var (cell, sourceFormat) in sourceFormats)
+        {
+            if (outputFormats.TryGetValue(cell, out var outputFormat) && !string.Equals(sourceFormat, outputFormat, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"启用“以显示精度为准”的工作簿在工作表“{sheetName}”的 "
+                    + $"{OpenXmlPackageHelper.IndexToColumnName(cell.Column)}{cell.Row} 改变了数字格式，可能影响公式重算结果。");
+            }
+        }
+    }
+
+    private static Dictionary<(int Row, int Column), string> ReadNumericNumberFormats(XElement sheet, XElement? styles)
+    {
+        var formats = new Dictionary<(int Row, int Column), string>();
+        var rowIndex = 0;
+        foreach (var row in OpenXmlPackageHelper.EnumerateAllRows(sheet))
+        {
+            var firstAddress = (string?)row.Element(Ns + "c")?.Attribute("r");
+            rowIndex = (int?)row.Attribute("r") ?? (firstAddress is null
+                ? rowIndex + 1 : OpenXmlPackageHelper.ParseCellReference(firstAddress).Row);
+            var column = 0;
+            foreach (var cell in OpenXmlPackageHelper.EnumerateAllCells(row))
+            {
+                column = (string?)cell.Attribute("r") is { } address
+                    ? OpenXmlPackageHelper.ParseCellReference(address).Column : column + 1;
+                if (!IsNumeric(cell))
+                {
+                    continue;
+                }
+
+                formats[(rowIndex, column)] = ResolveNumberFormat(cell, styles);
+            }
+        }
+
+        return formats;
+    }
+
+    private static bool IsNumeric(XElement cell) =>
+        (string?)cell.Attribute("t") is null or "n"
+        && (cell.Element(Ns + "f") is not null
+            || (double.TryParse((string?)cell.Element(Ns + "v"), NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+                && double.IsFinite(value)));
+
+    private static string ResolveNumberFormat(XElement cell, XElement? styles)
+    {
+        if (styles is null)
+        {
+            return "#0";
+        }
+
+        var cellStyles = styles.Element(Ns + "cellXfs")?.Elements(Ns + "xf").ToList();
+        if (cellStyles is null || cellStyles.Count == 0)
+        {
+            return "#0";
+        }
+
+        var index = (int?)cell.Attribute("s") ?? 0;
+        if (index < 0 || index >= cellStyles.Count)
+        {
+            return "#invalid";
+        }
+
+        var parents = styles.Element(Ns + "cellStyleXfs")?.Elements(Ns + "xf").ToArray() ?? [];
+        var numFmtId = (int?)cellStyles[index].Attribute("numFmtId");
+        if ((numFmtId is null || (bool?)cellStyles[index].Attribute("applyNumberFormat") == false)
+            && (int?)cellStyles[index].Attribute("xfId") is { } parent && parent >= 0 && parent < parents.Length)
+        {
+            numFmtId = (int?)parents[parent].Attribute("numFmtId");
+        }
+
+        var id = numFmtId ?? 0;
+        var code = styles.Element(Ns + "numFmts")?.Elements(Ns + "numFmt")
+            .LastOrDefault(format => (int?)format.Attribute("numFmtId") == id)?.Attribute("formatCode")?.Value;
+        return code is null ? "#" + id.ToString(CultureInfo.InvariantCulture) : "code:" + code;
     }
 
     private static IEnumerable<CellSignature> ReadCells(XElement sheet, IReadOnlyList<string> sharedStrings,
         int? styleCount, CancellationToken cancellationToken)
     {
         var rowIndex = 0;
-        foreach (var row in sheet.Elements(Ns + "sheetData").Elements(Ns + "row"))
+        foreach (var row in OpenXmlPackageHelper.EnumerateAllRows(sheet))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var firstAddress = (string?)row.Element(Ns + "c")?.Attribute("r");
             rowIndex = (int?)row.Attribute("r") ?? (firstAddress is null
                 ? rowIndex + 1 : OpenXmlPackageHelper.ParseCellReference(firstAddress).Row);
             var column = 0;
-            foreach (var cell in row.Elements(Ns + "c"))
+            foreach (var cell in OpenXmlPackageHelper.EnumerateAllCells(row))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if ((string?)cell.Attribute("r") is { } address)
@@ -272,6 +521,14 @@ public sealed class WorkbookIntegrityValidator
     }
 
     private static void CheckIndex(XElement element, string attribute, int count, string description)
+    {
+        if ((int?)element.Attribute(attribute) is { } index && (index < 0 || index >= count))
+        {
+            throw new InvalidOperationException($"成品{description} {attribute}={index} 超出表中 {count} 项的范围。");
+        }
+    }
+
+    private static void CheckStyleIndex(XElement element, string attribute, int count, string description)
     {
         if ((int?)element.Attribute(attribute) is { } index && (index < 0 || index >= count))
         {

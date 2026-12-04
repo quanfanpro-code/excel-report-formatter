@@ -12,11 +12,18 @@ public sealed class HeaderAndColumnAnalyzer
     private static readonly Regex SpecificPeriodLabel = new(
         @"\A(?:(?:19[0-9]{2}|20[0-9]{2}|2100)年?|(?:[1-9]|1[0-2])月|[Qq][1-4]|[一二三四]季度)\z");
 
+    private static readonly FrozenSet<string> StrongHeaderLabels = new[]
+    {
+        "序号", "编号", "凭证号", "项目", "项目名称", "名称", "摘要", "日期", "金额", "审核金额",
+        "数量", "单价", "单位", "规格", "型号", "科目", "行次", "备注", "部门", "期初", "期末",
+        "借方", "贷方", "余额"
+    }.ToFrozenSet(StringComparer.Ordinal);
+
     public ColumnAnalysisResult Analyze(
         XDocument worksheetDoc, IReadOnlyList<string> sharedStrings, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var (bounds, rows) = ReadRows(worksheetDoc.Root, sharedStrings, cancellationToken);
+        var (bounds, rows) = ReadRows(worksheetDoc.Root!, sharedStrings, cancellationToken);
         if (bounds.IsEmpty)
         {
             return new ColumnAnalysisResult(bounds, 0, 0, FrozenSet<int>.Empty, FrozenDictionary<int, string>.Empty);
@@ -24,10 +31,34 @@ public sealed class HeaderAndColumnAnalyzer
 
         var (headerStart, headerEnd) = FindHeaderRows(rows, bounds, cancellationToken);
         var headers = ReadColumnHeaders(rows, headerStart, headerEnd, cancellationToken);
+        var excluded = BuildExcludedColumns(headers);
+        var firstHeaderIsMonetary = headers.TryGetValue(bounds.MinColumn, out var firstHeader)
+            && ExcelFormattingRules.IsExplicitMonetaryHeaderText(firstHeader.Text);
+        if (!firstHeaderIsMonetary && HasSerialNumbers(rows, bounds.MinColumn, headerEnd, cancellationToken))
+        {
+            excluded.Add(bounds.MinColumn);
+        }
+
+        var blocks = new List<HeaderBlock>();
+        if (headerStart > 0)
+        {
+            blocks.Add(new HeaderBlock(headerStart, headerEnd, excluded.ToFrozenSet(),
+                headers.ToFrozenDictionary(entry => entry.Key, entry => entry.Value.Text)));
+        }
+
+        blocks.AddRange(FindSubHeaderBlocks(rows, bounds, headerEnd, cancellationToken));
+        return new ColumnAnalysisResult(bounds, headerStart, headerEnd, excluded.ToFrozenSet(),
+            headers.ToFrozenDictionary(entry => entry.Key, entry => entry.Value.Text))
+        {
+            HeaderBlocks = blocks.OrderBy(block => block.StartRow).ToArray()
+        };
+    }
+
+    private static HashSet<int> BuildExcludedColumns(Dictionary<int, ColumnHeader> headers)
+    {
         var excluded = new HashSet<int>();
         foreach (var (column, header) in headers)
         {
-            cancellationToken.ThrowIfCancellationRequested();
             if (header.HasMergedParent && SpecificPeriodLabel.IsMatch(header.LeafText))
             {
                 continue;
@@ -40,13 +71,59 @@ public sealed class HeaderAndColumnAnalyzer
             }
         }
 
-        if (HasSerialNumbers(rows, bounds.MinColumn, headerEnd, cancellationToken))
+        return excluded;
+    }
+
+    private static IEnumerable<HeaderBlock> FindSubHeaderBlocks(SortedDictionary<int, List<SheetCell>> rows,
+        SheetBounds bounds, int primaryHeaderEnd, CancellationToken cancellationToken)
+    {
+        var rowKeys = rows.Keys.ToList();
+        for (var index = 0; index < rowKeys.Count; index++)
         {
-            excluded.Add(bounds.MinColumn);
+            cancellationToken.ThrowIfCancellationRequested();
+            var row = rowKeys[index];
+            if (row <= primaryHeaderEnd || !IsSubHeaderRow(rows[row], rowKeys, index))
+            {
+                continue;
+            }
+
+            var headers = ReadColumnHeaders(rows, row, row, cancellationToken);
+            var excluded = BuildExcludedColumns(headers);
+            if (headers.TryGetValue(bounds.MinColumn, out var firstHeader)
+                && ExcelFormattingRules.IsExplicitMonetaryHeaderText(firstHeader.Text))
+            {
+                excluded.Remove(bounds.MinColumn);
+            }
+
+            yield return new HeaderBlock(row, row, excluded.ToFrozenSet(),
+                headers.ToFrozenDictionary(entry => entry.Key, entry => entry.Value.Text));
+        }
+    }
+
+    private static bool IsSubHeaderRow(List<SheetCell> cells, List<int> rowKeys, int index)
+    {
+        var texts = cells.Where(cell => cell.Text is not null)
+            .Select(cell => cell.Text!.Trim())
+            .Where(text => text.Length > 0)
+            .ToList();
+        if (texts.Count == 0 || !texts.Any(StrongHeaderLabels.Contains))
+        {
+            return false;
         }
 
-        return new ColumnAnalysisResult(bounds, headerStart, headerEnd, excluded.ToFrozenSet(),
-            headers.ToFrozenDictionary(entry => entry.Key, entry => entry.Value.Text));
+        if (cells.Any(cell => cell.HasFormula || (cell.Number is not null && !IsHeaderYear(cell))))
+        {
+            return false;
+        }
+
+        if (index + 1 >= rowKeys.Count)
+        {
+            return false;
+        }
+
+        // 子表头下方必须紧跟数据行；空行分隔、或同行有多个表头词时认定为新表段。
+        var hasGapBefore = index == 0 || rowKeys[index - 1] < rowKeys[index] - 1;
+        return hasGapBefore || texts.Count >= 2 || cells.Count >= 2;
     }
 
     private static Dictionary<int, ColumnHeader> ReadColumnHeaders(
@@ -87,10 +164,10 @@ public sealed class HeaderAndColumnAnalyzer
     }
 
     private static (SheetBounds Bounds, SortedDictionary<int, List<SheetCell>> Rows) ReadRows(
-        XElement? root, IReadOnlyList<string> sharedStrings, CancellationToken cancellationToken)
+        XElement root, IReadOnlyList<string> sharedStrings, CancellationToken cancellationToken)
     {
         var merges = new Dictionary<(int Row, int Column), (int LastRow, int LastColumn)>();
-        foreach (var merge in root?.Element(Ns + "mergeCells")?.Elements(Ns + "mergeCell") ?? [])
+        foreach (var merge in root.Element(Ns + "mergeCells")?.Elements(Ns + "mergeCell") ?? [])
         {
             cancellationToken.ThrowIfCancellationRequested();
             if ((string?)merge.Attribute("ref") is { } reference)
@@ -106,12 +183,12 @@ public sealed class HeaderAndColumnAnalyzer
         var maxRow = 0;
         var maxColumn = 0;
         var rowIndex = 0;
-        foreach (var row in root?.Element(Ns + "sheetData")?.Elements(Ns + "row") ?? [])
+        foreach (var row in OpenXmlPackageHelper.EnumerateAnalysisRows(root))
         {
             cancellationToken.ThrowIfCancellationRequested();
             rowIndex = (int?)row.Attribute("r") ?? rowIndex + 1;
             var column = 0;
-            foreach (var element in row.Elements(Ns + "c"))
+            foreach (var element in OpenXmlPackageHelper.EnumerateAnalysisCells(row))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if ((string?)element.Attribute("r") is { } address)
@@ -313,6 +390,11 @@ public sealed class HeaderAndColumnAnalyzer
             return true;
         }
 
+        if (years.Any(year => year != Math.Truncate(year) || year is < 1900 or > 2100))
+        {
+            return false;
+        }
+
         var direction = Math.Sign(years[1] - years[0]);
         if (direction == 0)
         {
@@ -321,8 +403,8 @@ public sealed class HeaderAndColumnAnalyzer
 
         for (var i = 1; i < years.Count; i++)
         {
-            var diff = (years[i] - years[i - 1]) * direction;
-            if (diff is < 1 or > 5)
+            // 只要求严格单调递增或递减，允许跨度较大的多年份对比表（如 2019 与 2025）。
+            if ((years[i] - years[i - 1]) * direction < 1)
             {
                 return false;
             }

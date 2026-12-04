@@ -7,7 +7,7 @@ public static class ExcelFormattingRules
     public const int A4PaperSize = 9;
     public const double PortraitScaleThreshold = 0.70d;
     public const double SinglePageHeightTolerance = 1.15d;
-    public const string DefaultFooterText = "&C&\"Times New Roman,常规\"&9第 &P 页，共 &N 页";
+    public const string DefaultFooterText = "&C&\"Times New Roman,Regular\"&9第 &P 页，共 &N 页";
 
     public const double TopMarginCentimeters = 2.0d;
     public const double BottomMarginCentimeters = 3.0d;
@@ -95,6 +95,92 @@ public static class ExcelFormattingRules
         !string.IsNullOrWhiteSpace(numberFormat)
         && DateFormatTokens.Matches(numberFormat).Any(match => match.Groups["date"].Success);
 
+    /// <summary>
+    /// 检测自定义数字格式各数值区段末尾的单位缩放逗号（一个逗号除以一千，两个除以一百万）。
+    /// 引号内文字、反斜杠转义、方括号颜色或条件均不参与判断。
+    /// </summary>
+    public static int CountUnitScalingCommas(string? numberFormat)
+    {
+        if (string.IsNullOrEmpty(numberFormat))
+        {
+            return 0;
+        }
+
+        var total = 0;
+        foreach (var section in SplitFormatSections(numberFormat))
+        {
+            var lastPlaceholder = -1;
+            for (var i = 0; i < section.Length; i++)
+            {
+                var character = section[i];
+                if (character == '\\')
+                {
+                    i++;
+                    continue;
+                }
+
+                if (character == '"')
+                {
+                    var end = section.IndexOf('"', i + 1);
+                    i = end < 0 ? section.Length : end;
+                    continue;
+                }
+
+                if (character == '[')
+                {
+                    var end = section.IndexOf(']', i + 1);
+                    i = end < 0 ? section.Length : end;
+                    continue;
+                }
+
+                if (character is '0' or '#' or '?')
+                {
+                    lastPlaceholder = i;
+                }
+            }
+
+            if (lastPlaceholder < 0)
+            {
+                continue;
+            }
+
+            for (var i = lastPlaceholder + 1; i < section.Length; i++)
+            {
+                var character = section[i];
+                if (character == '\\')
+                {
+                    i++;
+                }
+                else if (character == '"' || character == '[')
+                {
+                    break;
+                }
+                else if (character == ',')
+                {
+                    total++;
+                }
+            }
+        }
+
+        return total;
+    }
+
+    public static bool HasUnitScalingCommas(string? numberFormat) => CountUnitScalingCommas(numberFormat) > 0;
+
+    /// <summary>列头明确表达金额含义时返回 true，用于压过“最左列递增整数=序号”的启发式。</summary>
+    public static bool IsExplicitMonetaryHeaderText(string? headerText)
+    {
+        var text = headerText?.Trim();
+        if (string.IsNullOrEmpty(text) || IsNonMonetaryHeaderText(text))
+        {
+            return false;
+        }
+
+        return text.EndsWith('费')
+            || MonetaryUnitLabels.Any(unit => text.EndsWith(unit, StringComparison.Ordinal))
+            || MonetaryKeywords.Any(word => text.Contains(word, StringComparison.Ordinal));
+    }
+
     public static bool IsNonMonetaryHeaderText(string? headerText)
     {
         var text = headerText?.Trim();
@@ -119,4 +205,40 @@ public static class ExcelFormattingRules
     }
 
     internal static bool IsMonetaryUnitLabel(string? text) => Array.IndexOf(MonetaryUnitLabels, text) >= 0;
+
+    private static IEnumerable<string> SplitFormatSections(string formatCode)
+    {
+        var start = 0;
+        var inQuote = false;
+        var inBracket = false;
+        for (var i = 0; i < formatCode.Length; i++)
+        {
+            var character = formatCode[i];
+            if (character == '\\')
+            {
+                i++;
+                continue;
+            }
+
+            if (character == '"' && !inBracket)
+            {
+                inQuote = !inQuote;
+            }
+            else if (character == '[' && !inQuote)
+            {
+                inBracket = true;
+            }
+            else if (character == ']' && inBracket)
+            {
+                inBracket = false;
+            }
+            else if (character == ';' && !inQuote && !inBracket)
+            {
+                yield return formatCode[start..i];
+                start = i + 1;
+            }
+        }
+
+        yield return formatCode[start..];
+    }
 }

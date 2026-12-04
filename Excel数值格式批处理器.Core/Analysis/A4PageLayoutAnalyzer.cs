@@ -39,7 +39,6 @@ public sealed class A4PageLayoutAnalyzer
         var validDefaultColWidth = defaultColWidth > 0 ? Math.Min(defaultColWidth.Value, 255) : (double?)null;
         var defaultHeight = (double?)sheetFormat?.Attribute("defaultRowHeight") ?? 15;
         var implicitHeight = (bool?)sheetFormat?.Attribute("zeroHeight") == true ? 0 : defaultHeight;
-
         var maxAreaWidthPoints = 0d;
         var totalHeightPoints = 0d;
         foreach (var area in activeAreas)
@@ -77,7 +76,7 @@ public sealed class A4PageLayoutAnalyzer
         var estimatedWidths = new double[explicitWidths.Length];
         var height = (bounds.MaxRow - bounds.MinRow + 1) * implicitHeight;
         var rowIndex = 0;
-        foreach (var row in sheet.Element(Ns + "sheetData")?.Elements(Ns + "row") ?? [])
+        foreach (var row in OpenXmlPackageHelper.EnumerateAnalysisRows(sheet))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var firstAddress = (string?)row.Element(Ns + "c")?.Attribute("r");
@@ -90,7 +89,7 @@ public sealed class A4PageLayoutAnalyzer
 
             height += (IsHidden(row) ? 0 : (double?)row.Attribute("ht") ?? defaultHeight) - implicitHeight;
             var column = 0;
-            foreach (var cell in row.Elements(Ns + "c"))
+            foreach (var cell in OpenXmlPackageHelper.EnumerateAnalysisCells(row))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 column = (string?)cell.Attribute("r") is { } address
@@ -128,9 +127,14 @@ public sealed class A4PageLayoutAnalyzer
     private static double?[] ReadColumnWidths(XElement sheet, SheetBounds bounds, CancellationToken cancellationToken)
     {
         var widths = new double?[bounds.MaxColumn + 1];
-        foreach (var col in sheet.Elements(Ns + "cols").Elements(Ns + "col"))
+        foreach (var col in sheet.Descendants(Ns + "col"))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (col.Attribute("min") is null || col.Attribute("max") is null)
+            {
+                continue;
+            }
+
             var min = Math.Max((int)col.Attribute("min")!, bounds.MinColumn);
             var max = Math.Min((int)col.Attribute("max")!, bounds.MaxColumn);
             var width = (double?)col.Attribute("width");

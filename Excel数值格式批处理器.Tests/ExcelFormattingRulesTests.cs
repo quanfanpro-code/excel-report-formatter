@@ -80,7 +80,7 @@ public class ExcelFormattingRulesTests
         Assert.Equal(9, ExcelFormattingRules.A4PaperSize);
         Assert.Equal(0.70, ExcelFormattingRules.PortraitScaleThreshold);
         Assert.Equal(1.15, ExcelFormattingRules.SinglePageHeightTolerance);
-        Assert.Equal("&C&\"Times New Roman,常规\"&9第 &P 页，共 &N 页", ExcelFormattingRules.DefaultFooterText);
+        Assert.Equal("&C&\"Times New Roman,Regular\"&9第 &P 页，共 &N 页", ExcelFormattingRules.DefaultFooterText);
     }
 
     [Theory]
@@ -97,6 +97,34 @@ public class ExcelFormattingRulesTests
     {
         Assert.Equal(isScalingPercent, ExcelFormattingRules.IsPercentageNumberFormat(format));
         Assert.Equal(hasLiteralPercent, ExcelFormattingRules.HasLiteralPercentSign(format));
+    }
+
+    [Theory]
+    [InlineData("#,##0.00", 0)]
+    [InlineData("#,##0.00,", 1)]
+    [InlineData("#,##0.00,,", 2)]
+    [InlineData("#,##0.00,[Red]", 1)]
+    [InlineData("[Red]#,##0.00", 0)]
+    [InlineData("0.00\"元,千\"", 0)]
+    [InlineData("0.00\\,", 0)]
+    [InlineData("0.00;[Red]#,##0.00", 0)]
+    public void 单位缩放逗号_只识别数字占位符之后的未转义逗号(string format, int expected)
+    {
+        Assert.Equal(expected, ExcelFormattingRules.CountUnitScalingCommas(format));
+        Assert.Equal(expected > 0, ExcelFormattingRules.HasUnitScalingCommas(format));
+    }
+
+    [Theory]
+    [InlineData("审核金额", true)]
+    [InlineData("支出金额（千元）", true)]
+    [InlineData("费用", true)]
+    [InlineData("项目", false)]
+    [InlineData("凭证号", false)]
+    [InlineData("费用编码", false)]
+    [InlineData("人员数量", false)]
+    public void 明确金额列名_优先于序号启发式(string header, bool expected)
+    {
+        Assert.Equal(expected, ExcelFormattingRules.IsExplicitMonetaryHeaderText(header));
     }
 
     [Fact]

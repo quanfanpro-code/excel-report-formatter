@@ -1,11 +1,32 @@
 using System.Xml.Linq;
 using Excel数值格式批处理器.Core;
 using Excel数值格式批处理器.Core.Analysis;
+using Excel数值格式批处理器.Core.OpenXml;
 
 namespace Excel数值格式批处理器.Tests;
 
 public sealed class A4PageLayoutAnalyzerTests
 {
+    private static readonly XNamespace Ns = OpenXmlPackageHelper.SpreadsheetNs;
+
+    [Fact]
+    public void 列宽保护只拓宽目标列并保留同区间其他列宽度()
+    {
+        var sheet = Worksheet("""<cols><col min="1" max="3" width="8" customWidth="1"/></cols><sheetData/>""");
+
+        var widened = new ColumnWidthProtector().Widen(sheet, new Dictionary<int, double> { [2] = 12.5 });
+
+        Assert.Equal(1, widened);
+        var columns = sheet.Root!.Element(Ns + "cols")!.Elements(Ns + "col").ToArray();
+        Assert.Equal(3, columns.Length);
+        Assert.Equal((1, 1, 8d), (int.Parse((string)columns[0].Attribute("min")!), int.Parse((string)columns[0].Attribute("max")!),
+            double.Parse((string)columns[0].Attribute("width")!)));
+        Assert.Equal((2, 2, 12.5d), (int.Parse((string)columns[1].Attribute("min")!), int.Parse((string)columns[1].Attribute("max")!),
+            double.Parse((string)columns[1].Attribute("width")!)));
+        Assert.Equal((3, 3, 8d), (int.Parse((string)columns[2].Attribute("min")!), int.Parse((string)columns[2].Attribute("max")!),
+            double.Parse((string)columns[2].Attribute("width")!)));
+    }
+
     [Theory]
     [InlineData(4, 13.4, 30, PageOrientation.Portrait, 1)]
     [InlineData(4, 13.4, 100, PageOrientation.Portrait, 0)]

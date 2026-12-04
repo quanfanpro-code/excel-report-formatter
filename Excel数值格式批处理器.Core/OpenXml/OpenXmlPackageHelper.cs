@@ -18,13 +18,13 @@ public static class OpenXmlPackageHelper
     public static readonly XNamespace MarkupCompatibilityNs = "http://schemas.openxmlformats.org/markup-compatibility/2006";
     public static readonly XNamespace ContentTypesNs = "http://schemas.openxmlformats.org/package/2006/content-types";
 
-    private const string WorkbookPath = "xl/workbook.xml";
-    private const string WorkbookRelsPath = "xl/_rels/workbook.xml.rels";
-    private const string SharedStringsPath = "xl/sharedStrings.xml";
+    private const string DefaultWorkbookPath = "xl/workbook.xml";
+    private const string DefaultSharedStringsPath = "xl/sharedStrings.xml";
+    private const string DefaultThemePath = "xl/theme/theme1.xml";
     private const int MaxColumn = 16_384;
     private const int MaxRow = 1_048_576;
 
-    private static readonly Uri WorkbookUri = new($"https://workbook.invalid/{WorkbookPath}");
+    private static readonly Uri PackageUri = new("https://package.invalid/");
 
     private static readonly XName[] WorksheetOrder = SpreadsheetOrder(
         "sheetPr dimension sheetViews sheetFormatPr cols sheetData sheetCalcPr sheetProtection protectedRanges " +
@@ -79,11 +79,11 @@ public static class OpenXmlPackageHelper
         try
         {
             using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
-            var entry = archive.GetEntry(WorkbookPath);
-            hasWorkbook = entry is not null;
+            var workbookPath = ResolveWorkbookPartPath(archive);
+            hasWorkbook = archive.GetEntry(workbookPath) is not null;
             if (hasWorkbook)
             {
-                var doc = LoadXmlEntry(archive, WorkbookPath);
+                var doc = LoadXmlEntry(archive, workbookPath);
                 isStrictOpenXml = doc.Root?.Name.Namespace == StrictSpreadsheetNs;
             }
         }
@@ -107,21 +107,49 @@ public static class OpenXmlPackageHelper
         }
     }
 
+    /// <summary>沿包级 officeDocument 关系定位真实工作簿主部件，缺失时回退标准路径。</summary>
+    public static string ResolveWorkbookPartPath(ZipArchive archive)
+    {
+        if (archive.GetEntry("_rels/.rels") is not null)
+        {
+            var rels = LoadXmlEntry(archive, "_rels/.rels").Root;
+            foreach (var relationship in rels?.Elements(PackageRelNs + "Relationship") ?? [])
+            {
+                var type = (string?)relationship.Attribute("Type");
+                if (type is null || !type.EndsWith("/officeDocument", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var target = RequiredAttribute(relationship, "Target");
+                var entryPath = ResolvePartPath(string.Empty, target, (string?)relationship.Attribute("TargetMode"));
+                if (archive.GetEntry(entryPath) is not null)
+                {
+                    return entryPath;
+                }
+            }
+        }
+
+        return DefaultWorkbookPath;
+    }
+
     internal static string? FindWorkbookRelationshipTarget(ZipArchive archive, string relationshipTypeSuffix)
     {
-        if (archive.GetEntry(WorkbookRelsPath) is null)
+        var workbookPath = ResolveWorkbookPartPath(archive);
+        var relsPath = GetPartRelsPath(workbookPath);
+        if (archive.GetEntry(relsPath) is null)
         {
             return null;
         }
 
-        var rels = LoadXmlEntry(archive, WorkbookRelsPath).Root;
+        var rels = LoadXmlEntry(archive, relsPath).Root;
         foreach (var relationship in rels?.Elements(PackageRelNs + "Relationship") ?? [])
         {
             var type = (string?)relationship.Attribute("Type");
             if (type is not null && type.EndsWith(relationshipTypeSuffix, StringComparison.OrdinalIgnoreCase))
             {
                 var target = RequiredAttribute(relationship, "Target");
-                var entryPath = ResolveWorksheetPath(target, (string?)relationship.Attribute("TargetMode"));
+                var entryPath = ResolvePartPath(workbookPath, target, (string?)relationship.Attribute("TargetMode"));
                 if (archive.GetEntry(entryPath) is not null)
                 {
                     return entryPath;
@@ -140,10 +168,11 @@ public static class OpenXmlPackageHelper
             return existing;
         }
 
-        const string defaultStylesPath = "xl/styles.xml";
-        if (archive.GetEntry(defaultStylesPath) is not null)
+        var workbookPath = ResolveWorkbookPartPath(archive);
+        var stylesPath = CombinePartPath(workbookPath, "styles.xml");
+        if (archive.GetEntry(stylesPath) is not null)
         {
-            return defaultStylesPath;
+            return stylesPath;
         }
 
         var stylesDoc = new XDocument(
@@ -168,11 +197,12 @@ public static class OpenXmlPackageHelper
                     new XElement(SpreadsheetNs + "xf", new XAttribute("numFmtId", 0), new XAttribute("fontId", 0), new XAttribute("fillId", 0), new XAttribute("borderId", 0))),
                 new XElement(SpreadsheetNs + "cellXfs", new XAttribute("count", 1),
                     new XElement(SpreadsheetNs + "xf", new XAttribute("numFmtId", 0), new XAttribute("fontId", 0), new XAttribute("fillId", 0), new XAttribute("borderId", 0), new XAttribute("xfId", 0)))));
-        SaveXmlEntry(archive, defaultStylesPath, stylesDoc);
+        SaveXmlEntry(archive, stylesPath, stylesDoc);
 
-        if (archive.GetEntry(WorkbookRelsPath) is not null)
+        var relsPath = GetPartRelsPath(workbookPath);
+        if (archive.GetEntry(relsPath) is not null)
         {
-            var relsDoc = LoadXmlEntry(archive, WorkbookRelsPath);
+            var relsDoc = LoadXmlEntry(archive, relsPath);
             var relsRoot = relsDoc.Root!;
             var usedIds = relsRoot.Elements(PackageRelNs + "Relationship")
                 .Select(r => (string?)r.Attribute("Id"))
@@ -184,34 +214,136 @@ public static class OpenXmlPackageHelper
                 idNum++;
             }
 
+            var target = Path.GetFileName(stylesPath);
             relsRoot.Add(new XElement(PackageRelNs + "Relationship",
                 new XAttribute("Id", $"rId{idNum}"),
                 new XAttribute("Type", RelNs.NamespaceName + "/styles"),
-                new XAttribute("Target", "styles.xml")));
-            SaveXmlEntry(archive, WorkbookRelsPath, relsDoc);
+                new XAttribute("Target", target)));
+            SaveXmlEntry(archive, relsPath, relsDoc);
         }
 
         if (archive.GetEntry("[Content_Types].xml") is not null)
         {
             var ctDoc = LoadXmlEntry(archive, "[Content_Types].xml");
             var ctRoot = ctDoc.Root!;
+            var partName = "/" + stylesPath;
             var hasOverride = ctRoot.Elements(ContentTypesNs + "Override")
-                .Any(o => string.Equals((string?)o.Attribute("PartName"), "/xl/styles.xml", StringComparison.OrdinalIgnoreCase));
+                .Any(o => string.Equals((string?)o.Attribute("PartName"), partName, StringComparison.OrdinalIgnoreCase));
             if (!hasOverride)
             {
                 ctRoot.Add(new XElement(ContentTypesNs + "Override",
-                    new XAttribute("PartName", "/xl/styles.xml"),
+                    new XAttribute("PartName", partName),
                     new XAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml")));
                 SaveXmlEntry(archive, "[Content_Types].xml", ctDoc);
             }
         }
 
-        return defaultStylesPath;
+        return stylesPath;
+    }
+
+    /// <summary>把相对目标解析为包内部件路径；targetMode 为 External 时拒绝。</summary>
+    internal static string ResolvePartPath(string basePartPath, string target, string? targetMode)
+    {
+        // 仅用 URI 解析包内相对路径，不访问外部地址。
+        if (targetMode == "External" || target.StartsWith("//", StringComparison.Ordinal)
+            || target.Contains(':') || target.Contains('\\')
+            || !Uri.TryCreate(PackageUri, basePartPath, out var baseUri)
+            || !Uri.TryCreate(baseUri, target, out var uri)
+            || uri.Query.Length > 0 || uri.Fragment.Length > 0)
+        {
+            throw new InvalidDataException($"部件路径无效：{target}");
+        }
+
+        return uri.AbsolutePath.TrimStart('/');
+    }
+
+    internal static string GetPartRelsPath(string partPath)
+    {
+        var separator = partPath.LastIndexOf('/');
+        var directory = separator >= 0 ? partPath[..separator] : string.Empty;
+        var fileName = separator >= 0 ? partPath[(separator + 1)..] : partPath;
+        return (directory.Length == 0 ? string.Empty : directory + "/") + "_rels/" + fileName + ".rels";
+    }
+
+    internal static string CombinePartPath(string basePartPath, string relativePath)
+    {
+        var separator = basePartPath.LastIndexOf('/');
+        var directory = separator >= 0 ? basePartPath[..separator] : string.Empty;
+        if (relativePath.StartsWith('/'))
+        {
+            return relativePath.TrimStart('/');
+        }
+
+        return directory.Length == 0 ? relativePath : directory + "/" + relativePath;
+    }
+
+    /// <summary>仅当 calcPr/@fullPrecision 显式为 0 或 false 时才算启用“以显示精度为准”。</summary>
+    public static bool IsPrecisionAsDisplayed(XElement workbookRoot)
+    {
+        var value = (string?)workbookRoot.Element(SpreadsheetNs + "calcPr")?.Attribute("fullPrecision");
+        return value is not null
+            && (value.Equals("0", StringComparison.OrdinalIgnoreCase) || value.Equals("false", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>按文档顺序取得工作表全部行（含 mc:AlternateContent 各分支），用于改写与门禁。</summary>
+    internal static IEnumerable<XElement> EnumerateAllRows(XElement worksheetRoot) =>
+        worksheetRoot.Descendants(SpreadsheetNs + "row");
+
+    /// <summary>按文档顺序取得某行全部单元格（含 mc:AlternateContent 各分支），用于改写与门禁。</summary>
+    internal static IEnumerable<XElement> EnumerateAllCells(XElement row) =>
+        row.Descendants(SpreadsheetNs + "c");
+
+    /// <summary>分析场景只取兼容分支中第一个有效分支，避免 Choice 与 Fallback 重复计数。</summary>
+    internal static IEnumerable<XElement> EnumerateAnalysisRows(XElement worksheetRoot) =>
+        EnumerateAnalysisElements(worksheetRoot, SpreadsheetNs + "row");
+
+    /// <summary>分析场景只取兼容分支中第一个有效分支，避免 Choice 与 Fallback 重复计数。</summary>
+    internal static IEnumerable<XElement> EnumerateAnalysisCells(XElement row) =>
+        EnumerateAnalysisElements(row, SpreadsheetNs + "c");
+
+    private static IEnumerable<XElement> EnumerateAnalysisElements(XElement container, XName target)
+    {
+        foreach (var child in container.Elements())
+        {
+            if (child.Name == MarkupCompatibilityNs + "AlternateContent")
+            {
+                var branch = child.Elements().FirstOrDefault(node =>
+                    node.Name == MarkupCompatibilityNs + "Choice" || node.Name == MarkupCompatibilityNs + "Fallback");
+                if (branch is not null)
+                {
+                    foreach (var item in EnumerateAnalysisElements(branch, target))
+                    {
+                        yield return item;
+                    }
+                }
+
+                continue;
+            }
+
+            if (child.Name == target)
+            {
+                yield return child;
+                continue;
+            }
+
+            foreach (var item in EnumerateAnalysisElements(child, target))
+            {
+                yield return item;
+            }
+        }
     }
 
     internal static int GetWorksheetElementOrderIndex(XName name) => Array.IndexOf(WorksheetOrder, name);
 
-    internal static (int MinOrder, int MaxOrder) GetWorksheetElementOrderSpan(XElement element)
+    internal static int GetWorkbookElementOrderIndex(XName name) => Array.IndexOf(WorkbookOrder, name);
+
+    internal static (int MinOrder, int MaxOrder) GetWorksheetElementOrderSpan(XElement element) =>
+        GetElementOrderSpan(element, WorksheetOrder);
+
+    internal static (int MinOrder, int MaxOrder) GetWorkbookElementOrderSpan(XElement element) =>
+        GetElementOrderSpan(element, WorkbookOrder);
+
+    private static (int MinOrder, int MaxOrder) GetElementOrderSpan(XElement element, XName[] order)
     {
         if (element.Name == MarkupCompatibilityNs + "AlternateContent")
         {
@@ -226,7 +358,7 @@ public static class OpenXmlPackageHelper
 
                 foreach (var inner in branch.Elements())
                 {
-                    var idx = Array.IndexOf(WorksheetOrder, inner.Name);
+                    var idx = Array.IndexOf(order, inner.Name);
                     if (idx >= 0)
                     {
                         min = Math.Min(min, idx);
@@ -238,7 +370,7 @@ public static class OpenXmlPackageHelper
             return max >= 0 ? (min, max) : (-1, -1);
         }
 
-        var direct = Array.IndexOf(WorksheetOrder, element.Name);
+        var direct = Array.IndexOf(order, element.Name);
         return (direct, direct);
     }
 
@@ -277,8 +409,9 @@ public static class OpenXmlPackageHelper
 
     public static IReadOnlyList<WorksheetPartInfo> ReadWorksheetParts(ZipArchive archive)
     {
-        var workbook = LoadXmlEntry(archive, WorkbookPath);
-        var relationships = LoadXmlEntry(archive, WorkbookRelsPath).Root!
+        var workbookPath = ResolveWorkbookPartPath(archive);
+        var workbook = LoadXmlEntry(archive, workbookPath);
+        var relationships = LoadXmlEntry(archive, GetPartRelsPath(workbookPath)).Root!
             .Elements(PackageRelNs + "Relationship")
             .ToDictionary(relationship => RequiredAttribute(relationship, "Id"), StringComparer.Ordinal);
         var sheets = workbook.Root?.Element(SpreadsheetNs + "sheets")?.Elements(SpreadsheetNs + "sheet") ?? [];
@@ -300,7 +433,7 @@ public static class OpenXmlPackageHelper
             }
 
             var target = RequiredAttribute(relationship, "Target");
-            var entryPath = ResolveWorksheetPath(target, (string?)relationship.Attribute("TargetMode"));
+            var entryPath = ResolvePartPath(workbookPath, target, (string?)relationship.Attribute("TargetMode"));
             parts.Add(new WorksheetPartInfo(index, RequiredAttribute(sheet, "sheetId"), RequiredAttribute(sheet, "name"),
                 (string?)sheet.Attribute("state") ?? "visible", entryPath));
         }
@@ -310,12 +443,14 @@ public static class OpenXmlPackageHelper
 
     public static IReadOnlyList<string> ReadSharedStrings(ZipArchive archive)
     {
-        if (archive.GetEntry(SharedStringsPath) is null)
+        var sharedStringsPath = FindWorkbookRelationshipTarget(archive, "/sharedStrings")
+            ?? CombinePartPath(ResolveWorkbookPartPath(archive), "sharedStrings.xml");
+        if (archive.GetEntry(sharedStringsPath) is null)
         {
             return [];
         }
 
-        var root = LoadXmlEntry(archive, SharedStringsPath).Root!;
+        var root = LoadXmlEntry(archive, sharedStringsPath).Root!;
         return root.Elements(SpreadsheetNs + "si").Select(ReadRichText).ToArray();
     }
 
@@ -399,20 +534,6 @@ public static class OpenXmlPackageHelper
         Span<byte> header = stackalloc byte[8];
         return stream.ReadAtLeast(header, header.Length, throwOnEndOfStream: false) == header.Length
             && header.SequenceEqual(signature);
-    }
-
-    private static string ResolveWorksheetPath(string target, string? targetMode)
-    {
-        // 仅用 URI 解析包内相对路径，不访问外部地址。
-        if (targetMode == "External" || target.StartsWith("//", StringComparison.Ordinal)
-            || target.Contains(':') || target.Contains('\\')
-            || !Uri.TryCreate(WorkbookUri, target, out var uri)
-            || uri.Query.Length > 0 || uri.Fragment.Length > 0)
-        {
-            throw new InvalidDataException($"工作表部件路径无效：{target}");
-        }
-
-        return uri.AbsolutePath.TrimStart('/');
     }
 
     private static string RequiredAttribute(XElement element, XName name) =>

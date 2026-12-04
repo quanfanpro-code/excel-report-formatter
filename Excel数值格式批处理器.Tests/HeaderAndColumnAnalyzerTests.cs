@@ -1,6 +1,7 @@
 using System.Xml.Linq;
 using Excel数值格式批处理器.Core;
 using Excel数值格式批处理器.Core.Analysis;
+using Excel数值格式批处理器.Core.OpenXml;
 
 namespace Excel数值格式批处理器.Tests;
 
@@ -141,7 +142,7 @@ public sealed class HeaderAndColumnAnalyzerTests
     [InlineData("各年度支出", "B1:D1", 2023, 2024, 2025, 2)]
     [InlineData("分栏", "B1:D1", 1, 2, 3, 2)]
     [InlineData("审核金额", "B1:D1", 12, 8, 30, 1)]
-    [InlineData("审核金额", "B1:D1", 2024, 2000, 1988, 1)]
+    [InlineData("审核金额", "B1:D1", 2024, 2000, 1988, 2)]
     [InlineData("审核金额", "B1:D1", 2, 3, 4, 1)]
     [InlineData("审核金额", "B1:D1", 2, 1, 3, 1)]
     [InlineData("分年度投资", null, 2023, 2024, 2025, 2)]
@@ -502,6 +503,72 @@ public sealed class HeaderAndColumnAnalyzerTests
 
         Assert.Throws<OperationCanceledException>(() =>
             new HeaderAndColumnAnalyzer().Analyze(Worksheet(""), [], cancellationToken));
+    }
+
+    [Fact]
+    public void 跨年度超过五年的年份表头仍应识别并保护年份和序号()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>序号</v></c><c r="B1" t="str"><v>项目</v></c>
+              <c r="C1"><v>2019</v></c><c r="D1"><v>2025</v></c></row>
+            <row r="2"><c r="A2"><v>1</v></c><c r="B2" t="str"><v>材料</v></c><c r="C2"><v>100</v></c><c r="D2"><v>200</v></c></row>
+            <row r="3"><c r="A3"><v>2</v></c><c r="B3" t="str"><v>人工</v></c><c r="C3"><v>300</v></c><c r="D3"><v>400</v></c></row>
+            <row r="4"><c r="A4"><v>3</v></c><c r="B4" t="str"><v>合计</v></c><c r="C4"><v>400</v></c><c r="D4"><v>600</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 1), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        Assert.Equal("2019", analysis.ColumnHeaders[3]);
+        Assert.Equal("2025", analysis.ColumnHeaders[4]);
+        Assert.Contains(1, analysis.ExcludedColumns);
+        Assert.DoesNotContain(3, analysis.ExcludedColumns);
+        Assert.DoesNotContain(4, analysis.ExcludedColumns);
+    }
+
+    [Fact]
+    public void 最左列明确写审核金额时不得因数据为一二三而被当作序号排除()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>审核金额</v></c><c r="B1" t="str"><v>项目</v></c></row>
+            <row r="2"><c r="A2"><v>1</v></c><c r="B2" t="str"><v>材料</v></c></row>
+            <row r="3"><c r="A3"><v>2</v></c><c r="B3" t="str"><v>人工</v></c></row>
+            <row r="4"><c r="A4"><v>3</v></c><c r="B4" t="str"><v>合计</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.DoesNotContain(1, analysis.ExcludedColumns);
+    }
+
+    [Fact]
+    public void 同页第二段子表头应分段识别并保护凭证号列()
+    {
+        var worksheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>支出金额</v></c></row>
+            <row r="2"><c r="A2" t="str"><v>建筑</v></c><c r="B2"><v>518</v></c></row>
+            <row r="12"><c r="A12" t="str"><v>项目</v></c><c r="B12" t="str"><v>凭证号</v></c></row>
+            <row r="13"><c r="A13" t="str"><v>建筑</v></c><c r="B13" s="1"><v>15</v></c></row>
+            """);
+
+        var analysis = new HeaderAndColumnAnalyzer().Analyze(worksheet, []);
+
+        Assert.Equal((1, 1), (analysis.HeaderStartRow, analysis.HeaderEndRow));
+        var block = Assert.Single(analysis.HeaderBlocks, item => item.StartRow == 12);
+        Assert.Equal(12, block.EndRow);
+        Assert.Contains(2, block.ExcludedColumns);
+
+        var styles = XDocument.Parse($"""
+            <styleSheet xmlns="{OpenXmlPackageHelper.SpreadsheetNs}">
+              <numFmts count="1"><numFmt numFmtId="167" formatCode="000000"/></numFmts>
+              <cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="167"/></cellXfs>
+            </styleSheet>
+            """);
+        new NumberFormatRewriter().RewriteWorksheet(worksheet, styles, analysis, new Dictionary<int, double>());
+        Assert.Equal("1", (string?)worksheet.Descendants(OpenXmlPackageHelper.SpreadsheetNs + "c")
+            .Single(cell => (string?)cell.Attribute("r") == "B13").Attribute("s"));
+        Assert.NotEqual("1", (string?)worksheet.Descendants(OpenXmlPackageHelper.SpreadsheetNs + "c")
+            .Single(cell => (string?)cell.Attribute("r") == "B2").Attribute("s"));
     }
 
     private static XDocument Worksheet(string rows, params string[] mergeReferences)

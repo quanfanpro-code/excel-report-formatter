@@ -10,7 +10,14 @@ public sealed class NumberFormatRewriter
     private const int PercentageFormatId = 10;
 
     public int RewriteWorksheet(XDocument worksheetDoc, XDocument stylesDoc, ColumnAnalysisResult columnAnalysis,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        RewriteWorksheet(worksheetDoc, stylesDoc, columnAnalysis, null, cancellationToken);
+
+    /// <summary>
+    /// 改写金额与百分比格式，并记录各列按改写后显示文本估算的最小列宽。
+    /// </summary>
+    public int RewriteWorksheet(XDocument worksheetDoc, XDocument stylesDoc, ColumnAnalysisResult columnAnalysis,
+        IDictionary<int, double>? requiredColumnWidths, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var styles = stylesDoc.Root!;
@@ -49,49 +56,71 @@ public sealed class NumberFormatRewriter
         }
 
         var mappedStyles = new Dictionary<int, int>();
+        var formatActions = new Dictionary<int, CellFormatAction>();
         var formatted = 0;
         var rowIndex = 0;
-        foreach (var row in worksheetDoc.Root?.Element(Ns + "sheetData")?.Elements(Ns + "row") ?? [])
+        foreach (var row in OpenXmlPackageHelper.EnumerateAllRows(worksheetDoc.Root!))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var firstAddress = (string?)row.Element(Ns + "c")?.Attribute("r");
             rowIndex = (int?)row.Attribute("r") ?? (firstAddress is null
                 ? rowIndex + 1 : OpenXmlPackageHelper.ParseCellReference(firstAddress).Row);
+            var headerBlock = columnAnalysis.FindHeaderBlock(rowIndex);
+            var isSubHeaderRow = headerBlock is { } block && rowIndex >= block.StartRow && rowIndex <= block.EndRow;
+            var excludedColumns = headerBlock?.ExcludedColumns ?? columnAnalysis.ExcludedColumns;
             var column = 0;
-            foreach (var cell in row.Elements(Ns + "c"))
+            foreach (var cell in OpenXmlPackageHelper.EnumerateAllCells(row))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 StylesheetRewriter.RewriteRichText(cell.Elements(Ns + "is"), cancellationToken);
                 column = (string?)cell.Attribute("r") is { } address
                     ? OpenXmlPackageHelper.ParseCellReference(address).Column : column + 1;
-                if (rowIndex <= columnAnalysis.HeaderEndRow || columnAnalysis.ExcludedColumns.Contains(column) || !IsNumeric(cell))
+                if (isSubHeaderRow || rowIndex <= columnAnalysis.HeaderEndRow
+                    || excludedColumns.Contains(column) || !IsNumeric(cell))
                 {
                     continue;
                 }
 
                 var index = (int?)cell.Attribute("s") ?? 0;
-                if (!mappedStyles.TryGetValue(index, out var targetIndex))
+                if (index < 0 || index >= stylesByIndex.Count)
                 {
-                    if (index < 0 || index >= stylesByIndex.Count)
-                    {
-                        throw new InvalidOperationException($"单元格样式索引 {index} 超出范围。");
-                    }
+                    throw new InvalidOperationException($"单元格样式索引 {index} 超出范围。");
+                }
 
+                if (!formatActions.TryGetValue(index, out var action))
+                {
                     var style = stylesByIndex[index];
                     var numFmt = GetEffectiveNumberFormat(style, parentStyles);
                     var code = formatCodes.GetValueOrDefault(numFmt);
-                    targetIndex = index;
-                    if (!ExcelFormattingRules.IsBuiltInDateFormatId(numFmt) && numFmt is not (>= 27 and <= 36 or >= 50 and <= 54)
-                        && !ExcelFormattingRules.IsDateNumberFormat(code))
-                    {
-                        var isLiteralPercent = ExcelFormattingRules.HasLiteralPercentSign(code);
-                        var target = isLiteralPercent
-                            ? numFmt
+                    action = ExcelFormattingRules.IsBuiltInDateFormatId(numFmt) || numFmt is (>= 27 and <= 36 or >= 50 and <= 54)
+                        || ExcelFormattingRules.IsDateNumberFormat(code)
+                        ? CellFormatAction.Skip
+                        : ExcelFormattingRules.HasLiteralPercentSign(code) || ExcelFormattingRules.HasUnitScalingCommas(code)
+                            ? CellFormatAction.PreserveAlign
                             : ExcelFormattingRules.IsBuiltInPercentageFormatId(numFmt) || ExcelFormattingRules.IsPercentageNumberFormat(code)
-                                ? PercentageFormatId
-                                : amountId;
+                                ? CellFormatAction.Percentage
+                                : CellFormatAction.Amount;
+                    formatActions.Add(index, action);
+                }
+
+                if (action is CellFormatAction.Amount or CellFormatAction.Percentage)
+                {
+                    RecordRequiredWidth(requiredColumnWidths, column, cell, action == CellFormatAction.Percentage);
+                }
+
+                if (!mappedStyles.TryGetValue(index, out var targetIndex))
+                {
+                    targetIndex = index;
+                    if (action != CellFormatAction.Skip)
+                    {
+                        var style = stylesByIndex[index];
                         var clone = new XElement(style);
-                        clone.SetAttributeValue("numFmtId", target);
+                        clone.SetAttributeValue("numFmtId", action switch
+                        {
+                            CellFormatAction.PreserveAlign => GetEffectiveNumberFormat(style, parentStyles),
+                            CellFormatAction.Percentage => PercentageFormatId,
+                            _ => amountId
+                        });
                         clone.SetAttributeValue("applyNumberFormat", 1);
                         clone.SetAttributeValue("applyAlignment", 1);
                         var alignment = clone.Element(Ns + "alignment");
@@ -154,7 +183,7 @@ public sealed class NumberFormatRewriter
         foreach (var worksheet in worksheets)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            foreach (var row in worksheet.Root?.Element(Ns + "sheetData")?.Elements(Ns + "row") ?? [])
+            foreach (var row in OpenXmlPackageHelper.EnumerateAllRows(worksheet.Root!))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if ((int?)row.Attribute("s") is { } rowStyle && rowStyle >= 0 && rowStyle < oldStyles.Count)
@@ -162,7 +191,7 @@ public sealed class NumberFormatRewriter
                     usedIndices.Add(rowStyle);
                 }
 
-                foreach (var cell in row.Elements(Ns + "c"))
+                foreach (var cell in OpenXmlPackageHelper.EnumerateAllCells(row))
                 {
                     if ((int?)cell.Attribute("s") is { } cellStyle && cellStyle >= 0 && cellStyle < oldStyles.Count)
                     {
@@ -171,7 +200,7 @@ public sealed class NumberFormatRewriter
                 }
             }
 
-            foreach (var col in worksheet.Root?.Elements(Ns + "cols").Elements(Ns + "col") ?? [])
+            foreach (var col in worksheet.Root?.Descendants(Ns + "col") ?? [])
             {
                 if ((int?)col.Attribute("style") is { } colStyle && colStyle >= 0 && colStyle < oldStyles.Count)
                 {
@@ -208,7 +237,7 @@ public sealed class NumberFormatRewriter
         foreach (var worksheet in worksheets)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            foreach (var row in worksheet.Root?.Element(Ns + "sheetData")?.Elements(Ns + "row") ?? [])
+            foreach (var row in OpenXmlPackageHelper.EnumerateAllRows(worksheet.Root!))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if ((int?)row.Attribute("s") is { } rowStyle && remap.TryGetValue(rowStyle, out var mappedRowStyle))
@@ -216,7 +245,7 @@ public sealed class NumberFormatRewriter
                     row.SetAttributeValue("s", mappedRowStyle);
                 }
 
-                foreach (var cell in row.Elements(Ns + "c"))
+                foreach (var cell in OpenXmlPackageHelper.EnumerateAllCells(row))
                 {
                     if ((int?)cell.Attribute("s") is { } cellStyle && remap.TryGetValue(cellStyle, out var mappedCellStyle))
                     {
@@ -225,7 +254,7 @@ public sealed class NumberFormatRewriter
                 }
             }
 
-            foreach (var col in worksheet.Root?.Elements(Ns + "cols").Elements(Ns + "col") ?? [])
+            foreach (var col in worksheet.Root?.Descendants(Ns + "col") ?? [])
             {
                 if ((int?)col.Attribute("style") is { } colStyle && remap.TryGetValue(colStyle, out var mappedColStyle))
                 {
@@ -233,6 +262,24 @@ public sealed class NumberFormatRewriter
                 }
             }
         }
+    }
+
+    private static void RecordRequiredWidth(IDictionary<int, double>? requiredColumnWidths, int column,
+        XElement cell, bool percentage)
+    {
+        if (requiredColumnWidths is null
+            || !double.TryParse((string?)cell.Element(Ns + "v"), NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+            || !double.IsFinite(value))
+        {
+            return;
+        }
+
+        var text = percentage
+            ? (value * 100).ToString("0.00", CultureInfo.InvariantCulture) + "%"
+            : value.ToString("#,##0.00;-#,##0.00", CultureInfo.InvariantCulture);
+        // 新罗马 10 号数字比默认字体略窄，按 0.95 折算并预留 2.5 个字符安全余量。
+        var width = Math.Clamp(text.Length * 0.95 + 2.5, 9, 60);
+        requiredColumnWidths[column] = Math.Max(requiredColumnWidths.TryGetValue(column, out var existing) ? existing : 0, width);
     }
 
     private static bool IsNumeric(XElement cell) =>
@@ -277,5 +324,13 @@ public sealed class NumberFormatRewriter
         }
 
         return xfs;
+    }
+
+    private enum CellFormatAction
+    {
+        Skip,
+        PreserveAlign,
+        Percentage,
+        Amount
     }
 }

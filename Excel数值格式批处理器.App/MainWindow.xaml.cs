@@ -15,7 +15,6 @@ namespace Excel数值格式批处理器.App;
 public partial class MainWindow : FluentWindow
 {
     private static readonly ProcessingMode 固定处理模式 = ProcessingMode.NumberFormat | ProcessingMode.BorderUniform;
-    private const BorderUniformMode 固定边框模式 = BorderUniformMode.ExistingBordersOnly;
     private const string 固定处理项说明 = "纯白底纯黑字、新罗马与宋体、已有边框、金额两位小数右对齐、隐藏零值、A4 自动方向与标准页边距、一页宽与跨页重复表头";
     private readonly FileBatchPlanner _planner = new();
     private readonly ExcelWorkbookFormatter _formatter = new();
@@ -190,11 +189,15 @@ public partial class MainWindow : FluentWindow
             var token = _cancellationTokenSource.Token;
             IProgress<BatchRunProgress> progress = new Progress<BatchRunProgress>(ReportProgress);
             var summary = await Task.Run(() => _formatter.RunBatch(
-                plan, request.ProcessingModes, request.BorderUniformMode, progress, token), token);
+                plan, request.ProcessingModes, progress, token), token);
 
             var summaryMessage = summary.CompletionMessage;
             var rulesMessage = $"自动规则包括{固定处理项说明}。";
             AppendLog($"排版结束。{summaryMessage} {rulesMessage}", summary.FailureCount == 0 ? LogType.Success : LogType.Warning);
+            foreach (var warning in summary.Warnings)
+            {
+                AppendLog($"提示：{warning}", LogType.Warning);
+            }
             if (!_closeWhenFinished)
             {
                 System.Windows.MessageBox.Show(
@@ -252,16 +255,14 @@ public partial class MainWindow : FluentWindow
                 _selectedFolder,
                 GetIncludeSubfoldersCheckBox().IsChecked == true,
                 string.IsNullOrEmpty(outputDirectory) ? null : outputDirectory,
-                固定处理模式,
-                固定边框模式),
+                固定处理模式),
             InputSelectionMode.Files => new BatchRequest(
                 InputMode.Files,
                 _selectedFiles.ToArray(),
                 null,
                 false,
                 string.IsNullOrEmpty(outputDirectory) ? null : outputDirectory,
-                固定处理模式,
-                固定边框模式),
+                固定处理模式),
             _ => throw new InvalidOperationException("请先通过 GUI 浏览选择文件或文件夹。")
         };
     }

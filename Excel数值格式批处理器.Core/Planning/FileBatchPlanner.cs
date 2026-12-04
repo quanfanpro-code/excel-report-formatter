@@ -1,5 +1,7 @@
 namespace Excel数值格式批处理器.Core;
 
+using System.Text.RegularExpressions;
+
 public sealed class FileBatchPlanner
 {
     public IReadOnlyList<PlannedFileOperation> Plan(BatchRequest request)
@@ -143,7 +145,9 @@ public sealed class FileBatchPlanner
         }
 
         var rootDir = Path.GetFullPath(request.SelectedFolder);
+        var lexicalRoot = EnsureTrailingSeparator(rootDir);
         var canonicalRoot = EnsureTrailingSeparator(ResolveCanonicalPath(rootDir));
+        var canonicalOutput = ResolveOutputSubtree(request.OutputRootDirectory, lexicalRoot, canonicalRoot);
         var pending = new Queue<string>();
         var visitedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { canonicalRoot };
         pending.Enqueue(rootDir);
@@ -153,8 +157,14 @@ public sealed class FileBatchPlanner
             var currentDir = pending.Dequeue();
             foreach (var file in Directory.EnumerateFiles(currentDir, pattern, SearchOption.TopDirectoryOnly))
             {
+                if (IsFormattedOutputName(file))
+                {
+                    continue;
+                }
+
                 var canonicalFile = ResolveCanonicalPath(file);
-                if (canonicalFile.StartsWith(canonicalRoot, StringComparison.OrdinalIgnoreCase))
+                if (canonicalFile.StartsWith(canonicalRoot, StringComparison.OrdinalIgnoreCase)
+                    && (canonicalOutput is null || !canonicalFile.StartsWith(canonicalOutput, StringComparison.OrdinalIgnoreCase)))
                 {
                     yield return file;
                 }
@@ -173,12 +183,60 @@ public sealed class FileBatchPlanner
                     continue;
                 }
 
+                if (canonicalOutput is not null && canonicalSub.StartsWith(canonicalOutput, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 if (visitedDirs.Add(canonicalSub))
                 {
                     pending.Enqueue(subDir);
                 }
             }
         }
+    }
+
+    private static string? ResolveOutputSubtree(string? outputRoot, string lexicalRoot, string canonicalRoot)
+    {
+        if (string.IsNullOrWhiteSpace(outputRoot))
+        {
+            return null;
+        }
+
+        var fullOutput = Path.GetFullPath(outputRoot);
+        var canonicalOutput = EnsureTrailingSeparator(ResolveCanonicalPath(fullOutput));
+        if (canonicalOutput.Length <= canonicalRoot.Length
+            || !canonicalOutput.StartsWith(canonicalRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var lexicalOutput = EnsureTrailingSeparator(fullOutput);
+        if (!lexicalOutput.StartsWith(lexicalRoot, StringComparison.OrdinalIgnoreCase)
+            && !lexicalOutput.StartsWith(canonicalRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            // 输出路径字面上不在源目录内，却经目录联结落进源目录子树：按原有安全规则直接拒绝。
+            throw new InvalidOperationException($"输出目录通过目录联结指向源目录内部，可能覆盖源工作簿：{outputRoot}");
+        }
+
+        // 仅当输出目录是输入目录的真子目录时跳过；输出等于输入仍交给后续覆盖校验明确拒绝。
+        return canonicalOutput;
+    }
+
+    internal static bool IsFormattedOutputName(string path)
+    {
+        var name = Path.GetFileNameWithoutExtension(path);
+        const string marker = "_已排版";
+        var index = name.LastIndexOf(marker, StringComparison.Ordinal);
+        if (index <= 0)
+        {
+            return false;
+        }
+
+        var suffix = name[(index + marker.Length)..];
+        return suffix.Length == 0
+            || Regex.IsMatch(suffix, @"^\s*\(\d+\)$", RegexOptions.CultureInvariant)
+            || Regex.IsMatch(suffix, @"^_\d+$", RegexOptions.CultureInvariant);
     }
 
     private static string EnsureTrailingSeparator(string path) =>
@@ -193,7 +251,9 @@ public sealed class FileBatchPlanner
     private static bool IsLockFile(string path) => Path.GetFileName(path).StartsWith("~$", StringComparison.Ordinal);
 
     private static string WithFormattedSuffix(string path) =>
-        WithFileNameSuffix(path, "_已排版");
+        IsFormattedOutputName(path)
+            ? WithFileNameSuffix(path, "_2")
+            : WithFileNameSuffix(path, "_已排版");
 
     private static string ResolveDuplicateOutputPath(string proposedPath, HashSet<string> sourcePaths, HashSet<string> usedOutputPaths)
     {

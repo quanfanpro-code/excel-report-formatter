@@ -25,8 +25,7 @@ public sealed class FileBatchPlannerTests : IDisposable
             selectedFolder,
             includeSubfolders,
             outputRoot,
-            ProcessingMode.NumberFormat | ProcessingMode.BorderUniform,
-            BorderUniformMode.AllUsedRangeBorders);
+            ProcessingMode.NumberFormat | ProcessingMode.BorderUniform);
     }
 
     [Fact]
@@ -207,8 +206,7 @@ public sealed class FileBatchPlannerTests : IDisposable
             null,
             false,
             Path.Combine(_tempRoot, "输出目录"),
-            ProcessingMode.None,
-            BorderUniformMode.AllUsedRangeBorders);
+            ProcessingMode.None);
 
         var exception = Assert.Throws<ArgumentException>(() => planner.Plan(request));
 
@@ -353,6 +351,65 @@ public sealed class FileBatchPlannerTests : IDisposable
         {
             Directory.Delete(link, recursive: false);
         }
+    }
+
+    [Fact]
+    public void 文件夹再次运行_应跳过已有排版成品并自动避让目标名()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(_tempRoot, "决算目录")).FullName;
+        var source = Path.Combine(folder, "决算附表.xlsx");
+        var generated = Path.Combine(folder, "决算附表_已排版.xlsx");
+        File.WriteAllText(source, "源");
+        File.WriteAllText(generated, "首轮成品");
+
+        var plan = new FileBatchPlanner().Plan(CreateRequest(InputMode.Folder, [], folder, false, null));
+
+        var single = Assert.Single(plan);
+        Assert.Equal(source, single.SourcePath);
+        Assert.Equal(Path.Combine(folder, "决算附表_已排版 (2).xlsx"), single.OutputPath);
+    }
+
+    [Fact]
+    public void 输出目录位于输入目录内并递归_应跳过输出子树避免套娃()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(_tempRoot, "送审目录")).FullName;
+        var source = Path.Combine(root, "独立附表.xlsx");
+        var output = Directory.CreateDirectory(Path.Combine(root, "排版成果")).FullName;
+        var previous = Path.Combine(output, "独立附表.xlsx");
+        File.WriteAllText(source, "源");
+        File.WriteAllText(previous, "上一轮成品");
+
+        var plan = new FileBatchPlanner().Plan(CreateRequest(InputMode.Folder, [], root, true, output));
+
+        var single = Assert.Single(plan);
+        Assert.Equal(source, single.SourcePath);
+        Assert.Equal(Path.Combine(output, "独立附表 (2).xlsx"), single.OutputPath);
+    }
+
+    [Fact]
+    public void 手动单选已有成品文件_应允许处理并生成独立避让名()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(_tempRoot, "复核目录")).FullName;
+        var formatted = Path.Combine(folder, "报表_已排版.xlsx");
+        File.WriteAllText(formatted, "人工复核版");
+
+        var plan = new FileBatchPlanner().Plan(CreateRequest(InputMode.Files, [formatted], null, false, null));
+
+        var single = Assert.Single(plan);
+        Assert.Equal(formatted, single.SourcePath);
+        Assert.Equal(Path.Combine(folder, "报表_已排版_2.xlsx"), single.OutputPath);
+    }
+
+    [Fact]
+    public void 已有历史序号成品_再次单选时继续递增避让新名()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(_tempRoot, "历史目录")).FullName;
+        var formatted = Path.Combine(folder, "报表_已排版_2.xlsx");
+        File.WriteAllText(formatted, "历史成品");
+
+        var plan = new FileBatchPlanner().Plan(CreateRequest(InputMode.Files, [formatted], null, false, null));
+
+        Assert.Equal(Path.Combine(folder, "报表_已排版_2_2.xlsx"), Assert.Single(plan).OutputPath);
     }
 
     public void Dispose()

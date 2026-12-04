@@ -74,7 +74,7 @@ public sealed class ThemeAndStyleRewriterTests
             <si><r><rPr><rFont val="微软雅黑"/><charset val="134"/><b/><i/><color theme="2"/><sz val="14"/><u/><scheme val="major"/></rPr><t>报告文本</t></r></si>
             """);
 
-        var stats = new StylesheetRewriter().RewriteGlobalStyle(styles, strings, BorderUniformMode.ExistingBordersOnly);
+        var stats = new StylesheetRewriter().RewriteGlobalStyle(styles, strings);
 
         Assert.Equal(new StylesheetRewriteStats(1, 1, 1, 1), stats);
         var font = styles.Root!.Element(Ns + "fonts")!.Element(Ns + "font")!;
@@ -115,7 +115,7 @@ public sealed class ThemeAndStyleRewriterTests
             <si><r><rPr xmlns:ext="{extension}"><ext:first val="保留"/><b/><ext:second/><sz val="12"/></rPr><t>附表</t></r></si>
             """);
 
-        new StylesheetRewriter().RewriteGlobalStyle(styles, strings, BorderUniformMode.ExistingBordersOnly);
+        new StylesheetRewriter().RewriteGlobalStyle(styles, strings);
 
         var properties = Assert.Single(strings.Descendants(Ns + "rPr"));
         Assert.Equal([Ns + "rFont", Ns + "b", Ns + "color", Ns + "sz", extension + "first", extension + "second"],
@@ -243,6 +243,48 @@ public sealed class ThemeAndStyleRewriterTests
         Assert.Equal(Ns + "numFmts", styles.Root!.Elements().First().Name);
         Assert.Equal(164, (int?)styles.Root.Element(Ns + "numFmts")?.Element(Ns + "numFmt")?.Attribute("numFmtId"));
         Assert.Equal(["alignment", "protection"], styles.Descendants(Ns + "xf").Last().Elements().Select(node => node.Name.LocalName));
+    }
+
+    [Fact]
+    public void 带单位缩放的自定义数字格式保留原缩放语义并只统一右对齐()
+    {
+        var styles = Document("styleSheet", """
+            <numFmts count="1"><numFmt numFmtId="166" formatCode="#,##0.00,"/></numFmts>
+            <cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="166"/></cellXfs>
+            """);
+        var sheet = Document("worksheet", """
+            <sheetData><row r="1"><c r="A1" s="1"><v>1234567.89</v></c></row></sheetData>
+            """);
+        var analysis = new ColumnAnalysisResult(default, 0, 0, new HashSet<int>(), new Dictionary<int, string>());
+
+        Assert.Equal(1, new NumberFormatRewriter().RewriteWorksheet(sheet, styles, analysis));
+
+        var xf = styles.Root!.Element(Ns + "cellXfs")!.Elements().ElementAt(StyleIndex(sheet, "A1"));
+        Assert.Equal("166", (string?)xf.Attribute("numFmtId"));
+        Assert.Equal("right", (string?)xf.Element(Ns + "alignment")?.Attribute("horizontal"));
+        Assert.Contains(styles.Descendants(Ns + "numFmt"), format =>
+            (string?)format.Attribute("numFmtId") == "166" && (string?)format.Attribute("formatCode") == "#,##0.00,");
+    }
+
+    [Fact]
+    public void 条件格式差异样式只去除颜色并保留百分比日期与单位缩放语义()
+    {
+        var styles = Document("styleSheet", """
+            <dxfs count="4">
+              <dxf><font><color rgb="FFFF0000"/></font><numFmt numFmtId="200" formatCode="[Red]0.00%"/></dxf>
+              <dxf><numFmt numFmtId="201" formatCode="[Blue]yyyy-mm-dd"/></dxf>
+              <dxf><numFmt numFmtId="202" formatCode="[Green]#,##0.00,"/></dxf>
+              <dxf><numFmt numFmtId="203" formatCode="[Blue]"/></dxf>
+            </dxfs>
+            """);
+
+        new StylesheetRewriter().RewriteGlobalStyle(styles, null);
+
+        var formats = styles.Descendants(Ns + "dxf").Select(dxf => dxf.Element(Ns + "numFmt")).ToArray();
+        Assert.Equal("0.00%", (string?)formats[0]?.Attribute("formatCode"));
+        Assert.Equal("yyyy-mm-dd", (string?)formats[1]?.Attribute("formatCode"));
+        Assert.Equal("#,##0.00,", (string?)formats[2]?.Attribute("formatCode"));
+        Assert.Null(formats[3]);
     }
 
     private static void AssertFont(XElement font, string name)
