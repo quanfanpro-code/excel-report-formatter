@@ -10,31 +10,35 @@ public sealed class FileBatchPlanner
             throw new ArgumentException("至少要选择一种处理类型。");
         }
 
-        var plan = request.Mode switch
+        var rawPlan = request.Mode switch
         {
-            InputMode.Files => PlanForFiles(request),
-            InputMode.Folder => PlanForFolder(request),
+            InputMode.Files => CollectFilePairs(request),
+            InputMode.Folder => CollectFolderPairs(request),
             _ => throw new ArgumentOutOfRangeException(nameof(request.Mode))
         };
 
-        var sourcePaths = plan.Select(item => ResolveCanonicalPath(item.SourcePath))
+        var sourcePaths = rawPlan.Select(item => ResolveCanonicalPath(item.SourcePath))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var seenOutputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var item in plan)
+
+        // 先校验原始规划是否会直接撞上任一源工作簿（含目录联结/别名），避免把错误的“输出目录=源目录”静默改名掩盖。
+        foreach (var item in rawPlan)
         {
-            var canonicalOutput = ResolveCanonicalPath(item.OutputPath);
-            if (sourcePaths.Contains(canonicalOutput))
+            if (sourcePaths.Contains(ResolveCanonicalPath(item.OutputPath)))
             {
                 throw new InvalidOperationException($"输出路径会覆盖源工作簿：{item.OutputPath}");
             }
-
-            if (!seenOutputs.Add(canonicalOutput))
-            {
-                throw new InvalidOperationException($"输出路径存在冲突：{item.OutputPath}");
-            }
         }
 
-        return plan;
+        // 再对批内重名及磁盘上已存在的非源成品自动追加序号避让，绝不静默覆盖任何已有文件。
+        var finalPlan = new List<PlannedFileOperation>(rawPlan.Count);
+        var usedOutputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in rawPlan)
+        {
+            var safeOutput = ResolveDuplicateOutputPath(item.OutputPath, sourcePaths, usedOutputs);
+            finalPlan.Add(new PlannedFileOperation(item.SourcePath, safeOutput));
+        }
+
+        return finalPlan;
     }
 
     internal static string ResolveCanonicalPath(string path)
@@ -100,7 +104,7 @@ public sealed class FileBatchPlanner
             .ToArray();
     }
 
-    private static List<PlannedFileOperation> PlanForFiles(BatchRequest request)
+    private static List<PlannedFileOperation> CollectFilePairs(BatchRequest request)
     {
         if (request.SelectedFiles.Count == 0)
         {
@@ -108,24 +112,22 @@ public sealed class FileBatchPlanner
         }
 
         var plan = new List<PlannedFileOperation>();
-        var usedOutputPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var sourcePath in request.SelectedFiles.Where(IsSupportedExcelFile))
         {
             var outputPath = string.IsNullOrWhiteSpace(request.OutputRootDirectory)
                 ? WithFormattedSuffix(sourcePath)
                 : Path.Combine(request.OutputRootDirectory, Path.GetFileName(sourcePath));
-            outputPath = ResolveDuplicateOutputPath(outputPath, usedOutputPaths);
             plan.Add(new PlannedFileOperation(sourcePath, outputPath));
         }
 
         return plan;
     }
 
-    private static List<PlannedFileOperation> PlanForFolder(BatchRequest request)
+    private static List<PlannedFileOperation> CollectFolderPairs(BatchRequest request)
     {
         return EnumerateFolderFiles(request, "*.xlsx")
             .Where(IsSupportedExcelFile)
-            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
             .Select(path => new PlannedFileOperation(path,
                 string.IsNullOrWhiteSpace(request.OutputRootDirectory)
                     ? WithFormattedSuffix(path)
@@ -140,9 +142,49 @@ public sealed class FileBatchPlanner
             throw new ArgumentException("文件夹模式必须提供源目录。");
         }
 
-        var option = request.IncludeSubfolders ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
-        return Directory.EnumerateFiles(request.SelectedFolder, pattern, option);
+        var rootDir = Path.GetFullPath(request.SelectedFolder);
+        var canonicalRoot = EnsureTrailingSeparator(ResolveCanonicalPath(rootDir));
+        var pending = new Queue<string>();
+        var visitedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { canonicalRoot };
+        pending.Enqueue(rootDir);
+
+        while (pending.Count > 0)
+        {
+            var currentDir = pending.Dequeue();
+            foreach (var file in Directory.EnumerateFiles(currentDir, pattern, SearchOption.TopDirectoryOnly))
+            {
+                var canonicalFile = ResolveCanonicalPath(file);
+                if (canonicalFile.StartsWith(canonicalRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    yield return file;
+                }
+            }
+
+            if (!request.IncludeSubfolders)
+            {
+                continue;
+            }
+
+            foreach (var subDir in Directory.EnumerateDirectories(currentDir, "*", SearchOption.TopDirectoryOnly))
+            {
+                var canonicalSub = EnsureTrailingSeparator(ResolveCanonicalPath(subDir));
+                if (!canonicalSub.StartsWith(canonicalRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (visitedDirs.Add(canonicalSub))
+                {
+                    pending.Enqueue(subDir);
+                }
+            }
+        }
     }
+
+    private static string EnsureTrailingSeparator(string path) =>
+        path.EndsWith(Path.DirectorySeparatorChar) || path.EndsWith(Path.AltDirectorySeparatorChar)
+            ? path
+            : path + Path.DirectorySeparatorChar;
 
     private static bool IsSupportedExcelFile(string path) =>
         string.Equals(Path.GetExtension(path), ".xlsx", StringComparison.OrdinalIgnoreCase)
@@ -153,9 +195,10 @@ public sealed class FileBatchPlanner
     private static string WithFormattedSuffix(string path) =>
         WithFileNameSuffix(path, "_已排版");
 
-    private static string ResolveDuplicateOutputPath(string proposedPath, HashSet<string> usedOutputPaths)
+    private static string ResolveDuplicateOutputPath(string proposedPath, HashSet<string> sourcePaths, HashSet<string> usedOutputPaths)
     {
-        if (usedOutputPaths.Add(Path.GetFullPath(proposedPath)))
+        var canonicalProposed = ResolveCanonicalPath(proposedPath);
+        if (!sourcePaths.Contains(canonicalProposed) && !File.Exists(canonicalProposed) && usedOutputPaths.Add(canonicalProposed))
         {
             return proposedPath;
         }
@@ -163,7 +206,8 @@ public sealed class FileBatchPlanner
         for (var index = 2; ; index++)
         {
             var candidate = WithFileNameSuffix(proposedPath, $" ({index})");
-            if (usedOutputPaths.Add(Path.GetFullPath(candidate)))
+            var canonicalCandidate = ResolveCanonicalPath(candidate);
+            if (!sourcePaths.Contains(canonicalCandidate) && !File.Exists(canonicalCandidate) && usedOutputPaths.Add(canonicalCandidate))
             {
                 return candidate;
             }

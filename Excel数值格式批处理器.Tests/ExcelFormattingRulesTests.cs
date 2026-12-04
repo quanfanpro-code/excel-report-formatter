@@ -89,6 +89,9 @@ public class ExcelFormattingRulesTests
     [InlineData("0.00\"%\"", false, true)]
     [InlineData("0.00\\%", false, true)]
     [InlineData("#,##0.00\"%\"", false, true)]
+    [InlineData("[>=1]0.00\"%\";0.00%", false, true)]
+    [InlineData("0.00％", false, true)]
+    [InlineData("0.00\"％\"", false, true)]
     [InlineData("#,##0.00", false, false)]
     public void 百分比格式_应区分乘100百分号与文字百分号(string format, bool isScalingPercent, bool hasLiteralPercent)
     {

@@ -124,6 +124,17 @@ public sealed class WorkbookIntegrityValidator
                     }
                 }
 
+                var (altMin, altMax) = OpenXmlPackageHelper.GetWorksheetElementOrderSpan(child);
+                if (altMax >= 0)
+                {
+                    if (altMin < lastOrderIndex)
+                    {
+                        throw new InvalidOperationException($"工作表“{sheetName}”兼容分支节点顺序不符合 OpenXML 规范。");
+                    }
+
+                    lastOrderIndex = Math.Max(lastOrderIndex, altMax);
+                }
+
                 continue;
             }
 

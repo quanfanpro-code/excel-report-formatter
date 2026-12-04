@@ -309,6 +309,52 @@ public sealed class FileBatchPlannerTests : IDisposable
         }
     }
 
+    [Fact]
+    public void 同目录已有已排版成品时_应自动避让不静默覆盖()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(_tempRoot, "审定目录")).FullName;
+        var source = Path.Combine(folder, "决算附表.xlsx");
+        var reviewed = Path.Combine(folder, "决算附表_已排版.xlsx");
+        File.WriteAllText(source, "源");
+        File.WriteAllText(reviewed, "人工复核版");
+
+        var plan = new FileBatchPlanner().Plan(CreateRequest(InputMode.Files, [source], null, false, null));
+
+        var single = Assert.Single(plan);
+        Assert.Equal(Path.Combine(folder, "决算附表_已排版 (2).xlsx"), single.OutputPath);
+    }
+
+    [Fact]
+    public void 递归扫描文件夹时_应跳过指向所选根目录之外的目录联结()
+    {
+        var projectRoot = Directory.CreateDirectory(Path.Combine(_tempRoot, "送审项目")).FullName;
+        var outsideRoot = Directory.CreateDirectory(Path.Combine(_tempRoot, "其他项目")).FullName;
+        var insideFile = Path.Combine(projectRoot, "本项目附表.xlsx");
+        var outsideFile = Path.Combine(outsideRoot, "外项目机密.xlsx");
+        File.WriteAllText(insideFile, "in");
+        File.WriteAllText(outsideFile, "out");
+        var link = Path.Combine(projectRoot, "外部联结");
+        var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{outsideRoot}\"")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        using var proc = System.Diagnostics.Process.Start(psi)!;
+        proc.WaitForExit();
+        Assert.Equal(0, proc.ExitCode);
+
+        try
+        {
+            var plan = new FileBatchPlanner().Plan(CreateRequest(InputMode.Folder, [], projectRoot, true, Path.Combine(_tempRoot, "输出")));
+            var single = Assert.Single(plan);
+            Assert.Equal(insideFile, single.SourcePath);
+        }
+        finally
+        {
+            Directory.Delete(link, recursive: false);
+        }
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempRoot))

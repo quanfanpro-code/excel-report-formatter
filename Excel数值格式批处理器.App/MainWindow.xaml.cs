@@ -165,7 +165,6 @@ public partial class MainWindow : FluentWindow
         {
             var request = BuildRequest();
             var plan = _planner.Plan(request);
-            ValidatePlan(plan);
             var skippedCount = _planner.FindSkippedLegacyFiles(request).Count;
 
             if (plan.Count > 0)
@@ -265,19 +264,6 @@ public partial class MainWindow : FluentWindow
                 固定边框模式),
             _ => throw new InvalidOperationException("请先通过 GUI 浏览选择文件或文件夹。")
         };
-    }
-
-    private void ValidatePlan(IReadOnlyList<PlannedFileOperation> plan)
-    {
-        foreach (var item in plan)
-        {
-            var sourcePath = Path.GetFullPath(item.SourcePath);
-            var outputPath = Path.GetFullPath(item.OutputPath);
-            if (string.Equals(sourcePath, outputPath, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException("输出目录不能导致覆盖原文件，请重新选择输出目录。");
-            }
-        }
     }
 
     private void ReportProgress(BatchRunProgress progress)

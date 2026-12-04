@@ -308,12 +308,91 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         using (var archive = ZipFile.Open(broken, ZipArchiveMode.Update))
         {
             var sheet = Read(archive, NarrowSheet);
-            sheet.Root!.AddFirst(new XElement(Ns + "sheetViews", new XElement(Ns + "sheetView", new XAttribute("workbookViewId", 0))));
+            sheet.Root!.Element(Ns + "sheetPr")!.AddAfterSelf(new XElement(Ns + "sheetViews", new XElement(Ns + "sheetView", new XAttribute("workbookViewId", 0))));
             Write(archive, NarrowSheet, sheet);
         }
 
         var ex = Assert.Throws<InvalidOperationException>(() => new WorkbookIntegrityValidator().Validate(source, broken));
         Assert.Contains("重复的结构节点", ex.Message);
+    }
+
+    [Fact]
+    public void 兼容分支包装页面设置时_新增打印选项与页边距插入其前保持规范顺序()
+    {
+        var source = MakeWorkbook();
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            Write(archive, NarrowSheet, XDocument.Parse($"""
+                <worksheet xmlns="{Ns}" xmlns:mc="{OpenXmlPackageHelper.MarkupCompatibilityNs}" xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac">
+                  <sheetData>
+                    <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>金额</v></c></row>
+                    <row r="2"><c r="A2" t="str"><v>办公</v></c><c r="B2"><v>100</v></c></row>
+                  </sheetData>
+                  <mc:AlternateContent>
+                    <mc:Choice Requires="x14ac"><pageSetup paperSize="9" orientation="portrait"/></mc:Choice>
+                    <mc:Fallback><pageSetup paperSize="9" orientation="portrait"/></mc:Fallback>
+                  </mc:AlternateContent>
+                </worksheet>
+                """));
+        }
+
+        var output = Path.Combine(directory, "mc_pagesetup.xlsx");
+        new ExcelWorkbookFormatter().FormatFile(source, output, FullMode, BorderMode);
+
+        using var zip = ZipFile.OpenRead(output);
+        var names = Read(zip, NarrowSheet).Root!.Elements().Select(e => e.Name.LocalName).ToList();
+        Assert.True(names.IndexOf("printOptions") < names.IndexOf("pageMargins"));
+        Assert.True(names.IndexOf("pageMargins") < names.IndexOf("AlternateContent"));
+        Assert.True(names.IndexOf("AlternateContent") < names.IndexOf("headerFooter"));
+    }
+
+    [Fact]
+    public void 条件格式数字红字规则被清除且单文件被独占锁定时批次继续处理其余文件()
+    {
+        var source = MakeWorkbook(fileName: "dxf_numfmt.xlsx");
+        using (var archive = ZipFile.Open(source, ZipArchiveMode.Update))
+        {
+            var styles = Read(archive, Styles);
+            var dxfs = styles.Root!.Element(Ns + "dxfs");
+            if (dxfs is null)
+            {
+                dxfs = new XElement(Ns + "dxfs", new XAttribute("count", 1), new XElement(Ns + "dxf"));
+                styles.Root.Add(dxfs);
+            }
+            dxfs.Elements(Ns + "dxf").First().Add(new XElement(Ns + "numFmt",
+                new XAttribute("numFmtId", 0), new XAttribute("formatCode", "[Red]0\"元\"")));
+            Write(archive, Styles, styles);
+        }
+
+        var locked = MakeWorkbook(fileName: "locked.xlsx");
+        var outDir = Path.Combine(directory, "batch_out");
+        var goodOut = Path.Combine(outDir, "dxf_numfmt.xlsx");
+        var lockedOut = Path.Combine(outDir, "locked.xlsx");
+        using var exclusiveLock = File.Open(locked, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+        var summary = new ExcelWorkbookFormatter().RunBatch(
+            [new(locked, lockedOut), new(source, goodOut)],
+            FullMode, BorderMode);
+
+        Assert.Equal(1, summary.SuccessCount);
+        Assert.Equal(1, summary.FailureCount);
+        Assert.True(File.Exists(goodOut));
+        using var zip = ZipFile.OpenRead(goodOut);
+        Assert.Empty(Read(zip, Styles).Descendants(Ns + "dxf").Elements(Ns + "numFmt"));
+    }
+
+    [Fact]
+    public void 目标输出文件已存在时_FormatFile拒绝覆盖并保留原内容()
+    {
+        var source = MakeWorkbook(fileName: "src_no_overwrite.xlsx");
+        var existingTarget = Path.Combine(directory, "已复核成品.xlsx");
+        File.WriteAllBytes(existingTarget, [9, 9, 9, 9]);
+
+        var ex = Assert.Throws<InvalidOperationException>(() => new ExcelWorkbookFormatter().FormatFile(
+            source, existingTarget, FullMode, BorderMode));
+
+        Assert.Contains("已存在", ex.Message);
+        Assert.Equal(new byte[] { 9, 9, 9, 9 }, File.ReadAllBytes(existingTarget));
     }
 
     [Fact]
@@ -651,12 +730,11 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         var firstSource = MakeWorkbook();
         var secondSource = MakeWorkbook(extraRows: 40_000, fileName: "第二份.xlsx");
         var firstOutput = Path.Combine(directory, "已完成.xlsx");
-        var output = Path.Combine(directory, "既有成品.xlsx");
+        var output = Path.Combine(directory, "第二份成品.xlsx");
         PlannedFileOperation[] plan = [new(firstSource, firstOutput), new(secondSource, output)];
-        File.WriteAllBytes(output, [4, 5, 6]);
         var events = new ProgressLog();
         using var cancellation = new CancellationTokenSource();
-        using var watcher = new FileSystemWatcher(directory, ".既有成品.*.tmp.xlsx") { NotifyFilter = NotifyFilters.FileName };
+        using var watcher = new FileSystemWatcher(directory, ".第二份成品.*.tmp.xlsx") { NotifyFilter = NotifyFilters.FileName };
         watcher.Created += (_, _) => cancellation.Cancel();
         watcher.EnableRaisingEvents = true;
 
@@ -666,7 +744,7 @@ public sealed class WorkbookFormattingIntegrationTests : IDisposable
         Assert.True(cancellation.IsCancellationRequested);
         Assert.Equal(new BatchRunProgress(1, 2, $"排版完成：{firstOutput}"), Assert.Single(events.Events));
         new WorkbookIntegrityValidator().Validate(firstSource, firstOutput);
-        Assert.Equal(new byte[] { 4, 5, 6 }, File.ReadAllBytes(output));
+        Assert.False(File.Exists(output));
         Assert.Empty(TemporaryFiles());
     }
 

@@ -137,3 +137,16 @@
 - `dotnet test`：**256 项通过，0 失败，0 跳过**；
 - `dotnet build -c Release`：**0 警告，0 错误**；
 - `python scripts/实机验收公开样本.py`：耗时 113 ms，`CELL_AND_XML_CHECKS=PASS`、`OFFICECLI_VALIDATE (exit=0)`、`EXCEL_COM_CHECK=PASS (visible_sheets=3, I4="12.35%")`、`PDF_FONT_A4_CHECK=PASS (pages=3, cjk_fonts=['SimSun'], latin_fonts=['TimesNewRomanPS-BoldMT', 'TimesNewRomanPSMT'])`。
+
+---
+
+## 八、五轮对抗复核 9 项全量闭环与洁净发行版（v2.1.1，2026-12-04）
+
+针对四轮盲审 Codex 复现的 3 项阻塞项与 6 项重要项，全部修复并补齐自动化回归测试：
+
+1. **禁止静默覆盖磁盘已有成品**（`FileBatchPlanner.cs`、`ExcelWorkbookFormatter.cs`）：规划层在拦截撞源后对已存在的非源成品自动顺延序号避让，落盘层改用 `File.Move(..., overwrite: false)` 并在写入前拒绝覆盖已有文件。
+2. **`mc:AlternateContent` 展开顺序插入与校验**（`OpenXmlPackageHelper.cs`、`WorkbookIntegrityValidator.cs`）：按兼容分支内部有效节点顺序插入 `printOptions`/`pageMargins` 并在门禁校验分支顺序。
+3. **混合分段百分比与全角百分号保护**（`ExcelFormattingRules.cs`、`NumberFormatRewriter.cs`）：识别 `[>=1]0.00"%";0.00%` 及全角 `％` 格式并保留原显示口径仅设右对齐。
+4. **单文件独占锁定容错、并列分组年份、`<dxf>/<numFmt>` 清理、递归越界联结过滤、多块不连续 `Print_Area` 逐块测宽**：全部修复并通过回归测试。
+5. **洁净发行包防本机路径泄漏**：为 `Core.csproj` 与 `App.csproj` 配置 `Deterministic`、`ContinuousIntegrationBuild`、`PathMap` 与 Release `DebugType=none`，删除旧 `v2.1.0` 发行版并重新发布经逐字节扫描零路径泄漏的 `v2.1.1` 发行包。
+6. **测试实测**：`dotnet test` **266/266 通过**，`dotnet build -c Release` **0 警告 0 错误**。

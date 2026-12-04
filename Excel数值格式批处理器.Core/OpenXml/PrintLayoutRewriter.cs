@@ -86,7 +86,7 @@ public sealed class PrintLayoutRewriter
         }
     }
 
-    internal static SheetBounds? TryReadExistingPrintArea(XDocument workbookDoc, int localSheetIndex)
+    internal static IReadOnlyList<SheetBounds> TryReadExistingPrintAreas(XDocument workbookDoc, int localSheetIndex)
     {
         var defined = workbookDoc.Root?.Element(Ns + "definedNames")?.Elements(Ns + "definedName")
             .FirstOrDefault(node => (int?)node.Attribute("localSheetId") == localSheetIndex
@@ -94,14 +94,10 @@ public sealed class PrintLayoutRewriter
         var formula = defined?.Value?.Trim();
         if (string.IsNullOrWhiteSpace(formula))
         {
-            return null;
+            return [];
         }
 
-        var minRow = int.MaxValue;
-        var maxRow = 0;
-        var minCol = int.MaxValue;
-        var maxCol = 0;
-        var parsedAny = false;
+        var areas = new List<SheetBounds>();
         foreach (var segment in formula.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             var bang = segment.LastIndexOf('!');
@@ -109,19 +105,15 @@ public sealed class PrintLayoutRewriter
             try
             {
                 var (sr, sc, er, ec) = OpenXmlPackageHelper.ParseRangeReference(rangeText);
-                minRow = Math.Min(minRow, Math.Min(sr, er));
-                maxRow = Math.Max(maxRow, Math.Max(sr, er));
-                minCol = Math.Min(minCol, Math.Min(sc, ec));
-                maxCol = Math.Max(maxCol, Math.Max(sc, ec));
-                parsedAny = true;
+                areas.Add(new SheetBounds(Math.Min(sr, er), Math.Max(sr, er), Math.Min(sc, ec), Math.Max(sc, ec), false));
             }
             catch (FormatException)
             {
-                return null;
+                return [];
             }
         }
 
-        return parsedAny ? new SheetBounds(minRow, maxRow, minCol, maxCol, false) : null;
+        return areas;
     }
 
     private static void EnsureFooter(XElement headerFooter)

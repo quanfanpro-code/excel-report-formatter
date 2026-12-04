@@ -107,6 +107,25 @@ public sealed class A4PageLayoutAnalyzerTests
         Assert.Equal(PageOrientation.Portrait, narrowPrintArea.Orientation);
     }
 
+    [Fact]
+    public void 多块不连续窄打印区域逐块计算宽度不因中间空列切换为横向()
+    {
+        var plan = new A4PageLayoutAnalyzer().Analyze(
+            "明细",
+            Worksheet("""
+                <sheetData>
+                  <row r="1"><c r="A1" t="str"><v>左表</v></c><c r="B1"><v>100</v></c><c r="X1" t="str"><v>右表</v></c><c r="Y1"><v>200</v></c></row>
+                  <row r="2"><c r="A2" t="str"><v>合计</v></c><c r="B2"><v>100</v></c><c r="X2" t="str"><v>合计</v></c><c r="Y2"><v>200</v></c></row>
+                </sheetData>
+                """),
+            [],
+            new ColumnAnalysisResult(new SheetBounds(1, 2, 1, 25, false), 1, 1, new HashSet<int>(), new Dictionary<int, string>()),
+            existingPrintAreas: [new SheetBounds(1, 2, 1, 2, false), new SheetBounds(1, 2, 24, 25, false)]);
+
+        Assert.Equal(PageOrientation.Portrait, plan.Orientation);
+        Assert.Equal(0, plan.FitToHeight);
+    }
+
     private static A4PagePlan Analyze(string content, SheetBounds bounds, string sheetName = "明细", int headerEnd = 0,
         IReadOnlyList<string>? sharedStrings = null) =>
         new A4PageLayoutAnalyzer().Analyze(sheetName, Worksheet(content), sharedStrings ?? [],

@@ -25,6 +25,11 @@ public sealed class ExcelWorkbookFormatter
             throw new InvalidOperationException("输出路径不能与源工作簿相同。");
         }
 
+        if (File.Exists(canonicalOutput))
+        {
+            throw new InvalidOperationException($"目标输出文件已存在，为防覆盖已有成果已拒绝写入：{outputPath}");
+        }
+
         // 在发布成品前锁住源文件，目录别名也不能绕过 Windows 的覆盖保护。
         using var source = File.Open(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
         OpenXmlPackageHelper.EnsureValidXlsxFile(sourcePath);
@@ -59,7 +64,7 @@ public sealed class ExcelWorkbookFormatter
             new WorkbookIntegrityValidator().Validate(sourcePath, temp, cancellationToken);
             File.SetAttributes(temp, FileAttributes.Normal);
             cancellationToken.ThrowIfCancellationRequested();
-            File.Move(temp, outputPath, overwrite: true);
+            File.Move(temp, outputPath, overwrite: false);
             ownsTemp = false;
             return new SingleFileFormatResult(sourcePath, outputPath, sheets, formatted, borders);
         }
@@ -79,15 +84,25 @@ public sealed class ExcelWorkbookFormatter
         ValidateBatchCanonicalPaths(plan);
 
         var sourceLocks = new List<FileStream>();
+        var preLockErrors = new Dictionary<int, string>();
         try
         {
-            foreach (var operation in plan)
+            for (var i = 0; i < plan.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var fullSource = Path.GetFullPath(operation.SourcePath);
-                if (File.Exists(fullSource))
+                var fullSource = Path.GetFullPath(plan[i].SourcePath);
+                if (!File.Exists(fullSource))
+                {
+                    continue;
+                }
+
+                try
                 {
                     sourceLocks.Add(File.Open(fullSource, FileMode.Open, FileAccess.Read, FileShare.Read));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    preLockErrors[i] = $"处理失败：{plan[i].SourcePath}，文件正被其他程序占用或无读取权限（{ex.Message}）";
                 }
             }
 
@@ -95,22 +110,31 @@ public sealed class ExcelWorkbookFormatter
             var formatted = 0;
             var borders = 0;
             var failures = new List<string>();
-            foreach (var operation in plan)
+            for (var i = 0; i < plan.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                var operation = plan[i];
                 string message;
-                try
+                if (preLockErrors.TryGetValue(i, out var lockError))
                 {
-                    var result = FormatFile(operation.SourcePath, operation.OutputPath, processingModes, borderMode, cancellationToken);
-                    successes++;
-                    formatted += result.FormattedCellCount;
-                    borders += result.BorderTouchedCount;
-                    message = $"排版完成：{result.OutputPath}";
-                }
-                catch (Exception exception) when (exception is not OperationCanceledException)
-                {
-                    message = $"处理失败：{operation.SourcePath}，{exception.Message}";
+                    message = lockError;
                     failures.Add(message);
+                }
+                else
+                {
+                    try
+                    {
+                        var result = FormatFile(operation.SourcePath, operation.OutputPath, processingModes, borderMode, cancellationToken);
+                        successes++;
+                        formatted += result.FormattedCellCount;
+                        borders += result.BorderTouchedCount;
+                        message = $"排版完成：{result.OutputPath}";
+                    }
+                    catch (Exception exception) when (exception is not OperationCanceledException)
+                    {
+                        message = $"处理失败：{operation.SourcePath}，{exception.Message}";
+                        failures.Add(message);
+                    }
                 }
 
                 progress?.Report(new BatchRunProgress(successes + failures.Count, plan.Count, message));
@@ -201,8 +225,8 @@ public sealed class ExcelWorkbookFormatter
                     .Elements(Ns + "row").Elements(Ns + "c").Elements(Ns + "is"), cancellationToken);
             }
 
-            var existingPrintArea = PrintLayoutRewriter.TryReadExistingPrintArea(workbook, part.LocalSheetIndex);
-            var layout = layoutAnalyzer.Analyze(part.Name, worksheet, sharedStrings, columns, existingPrintArea, cancellationToken);
+            var existingPrintAreas = PrintLayoutRewriter.TryReadExistingPrintAreas(workbook, part.LocalSheetIndex);
+            var layout = layoutAnalyzer.Analyze(part.Name, worksheet, sharedStrings, columns, existingPrintAreas, cancellationToken);
             layoutRewriter.RewriteWorksheet(worksheet, layout, cancellationToken);
             layoutRewriter.EnsureDefinedNames(workbook, part.LocalSheetIndex, layout);
         }

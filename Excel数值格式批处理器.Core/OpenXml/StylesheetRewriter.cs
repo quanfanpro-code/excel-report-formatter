@@ -80,6 +80,7 @@ public sealed class StylesheetRewriter
         {
             cancellationToken.ThrowIfCancellationRequested();
             dxf.Elements(Ns + "fill").Remove();
+            dxf.Elements(Ns + "numFmt").Remove();
             if (dxf.Element(Ns + "font") is { } font)
             {
                 RewriteFont(font);

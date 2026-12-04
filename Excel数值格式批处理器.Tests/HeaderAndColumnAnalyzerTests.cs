@@ -182,6 +182,21 @@ public sealed class HeaderAndColumnAnalyzerTests
         Assert.Equal((1, 1), (detailResult.HeaderStartRow, detailResult.HeaderEndRow));
     }
 
+    [Fact]
+    public void 并列多个合并父表头各自下方的连续年份应识别为二级表头()
+    {
+        var sheet = Worksheet("""
+            <row r="1"><c r="A1" t="str"><v>项目</v></c><c r="B1" t="str"><v>实收金额</v></c><c r="D1" t="str"><v>结存金额</v></c></row>
+            <row r="2"><c r="B2"><v>2024</v></c><c r="C2"><v>2025</v></c><c r="D2"><v>2024</v></c><c r="E2"><v>2025</v></c></row>
+            <row r="3"><c r="A3" t="str"><v>材料</v></c><c r="B3"><v>100</v></c><c r="C3"><v>200</v></c><c r="D3"><v>300</v></c><c r="E3"><v>400</v></c></row>
+            """, ["A1:A2", "B1:C1", "D1:E1"]);
+
+        var result = new HeaderAndColumnAnalyzer().Analyze(sheet, []);
+
+        Assert.Equal((1, 2), (result.HeaderStartRow, result.HeaderEndRow));
+        Assert.Empty(result.ExcludedColumns);
+    }
+
     [Theory]
     [InlineData("各年度支出", "n", "2023", "2024")]
     [InlineData("按年份汇总", "str", "2024年", "2025年")]

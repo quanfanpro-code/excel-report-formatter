@@ -211,6 +211,37 @@ public static class OpenXmlPackageHelper
 
     internal static int GetWorksheetElementOrderIndex(XName name) => Array.IndexOf(WorksheetOrder, name);
 
+    internal static (int MinOrder, int MaxOrder) GetWorksheetElementOrderSpan(XElement element)
+    {
+        if (element.Name == MarkupCompatibilityNs + "AlternateContent")
+        {
+            var min = int.MaxValue;
+            var max = -1;
+            foreach (var branch in element.Elements())
+            {
+                if (branch.Name != MarkupCompatibilityNs + "Choice" && branch.Name != MarkupCompatibilityNs + "Fallback")
+                {
+                    continue;
+                }
+
+                foreach (var inner in branch.Elements())
+                {
+                    var idx = Array.IndexOf(WorksheetOrder, inner.Name);
+                    if (idx >= 0)
+                    {
+                        min = Math.Min(min, idx);
+                        max = Math.Max(max, idx);
+                    }
+                }
+            }
+
+            return max >= 0 ? (min, max) : (-1, -1);
+        }
+
+        var direct = Array.IndexOf(WorksheetOrder, element.Name);
+        return (direct, direct);
+    }
+
     public static XDocument LoadXmlEntry(ZipArchive archive, string entryPath)
     {
         var entry = archive.GetEntry(entryPath)
@@ -333,8 +364,28 @@ public static class OpenXmlPackageHelper
 
     public static string FormatSheetPrefix(string sheetName) => $"'{sheetName.Replace("'", "''")}'";
 
-    public static void InsertWorksheetElementInOrder(XElement worksheetRoot, XElement element) =>
-        InsertInOrder(worksheetRoot, element, WorksheetOrder);
+    public static void InsertWorksheetElementInOrder(XElement worksheetRoot, XElement element)
+    {
+        var position = Array.IndexOf(WorksheetOrder, element.Name);
+        if (position < 0)
+        {
+            throw new ArgumentException($"不支持插入节点：{element.Name}", nameof(element));
+        }
+
+        var next = worksheetRoot.Elements().FirstOrDefault(child =>
+        {
+            var (minOrder, _) = GetWorksheetElementOrderSpan(child);
+            return minOrder > position;
+        });
+        if (next is null)
+        {
+            worksheetRoot.Add(element);
+        }
+        else
+        {
+            next.AddBeforeSelf(element);
+        }
+    }
 
     public static void InsertWorkbookElementInOrder(XElement workbookRoot, XElement element) =>
         InsertInOrder(workbookRoot, element, WorkbookOrder);

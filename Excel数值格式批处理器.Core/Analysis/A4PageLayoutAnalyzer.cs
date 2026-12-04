@@ -14,26 +14,67 @@ public sealed class A4PageLayoutAnalyzer
 
     public A4PagePlan Analyze(string sheetName, XDocument worksheetDoc, IReadOnlyList<string> sharedStrings,
         ColumnAnalysisResult columnAnalysis, CancellationToken cancellationToken = default) =>
-        Analyze(sheetName, worksheetDoc, sharedStrings, columnAnalysis, existingPrintAreaBounds: null, cancellationToken);
+        Analyze(sheetName, worksheetDoc, sharedStrings, columnAnalysis, existingPrintAreas: null, cancellationToken);
 
     public A4PagePlan Analyze(string sheetName, XDocument worksheetDoc, IReadOnlyList<string> sharedStrings,
-        ColumnAnalysisResult columnAnalysis, SheetBounds? existingPrintAreaBounds, CancellationToken cancellationToken = default)
+        ColumnAnalysisResult columnAnalysis, SheetBounds? existingPrintAreaBounds, CancellationToken cancellationToken = default) =>
+        Analyze(sheetName, worksheetDoc, sharedStrings, columnAnalysis,
+            existingPrintAreaBounds is { IsEmpty: false } b ? [b] : null, cancellationToken);
+
+    public A4PagePlan Analyze(string sheetName, XDocument worksheetDoc, IReadOnlyList<string> sharedStrings,
+        ColumnAnalysisResult columnAnalysis, IReadOnlyList<SheetBounds>? existingPrintAreas, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var bounds = existingPrintAreaBounds is { IsEmpty: false } printBounds ? printBounds : columnAnalysis.Bounds;
-        if (bounds.IsEmpty)
+        var activeAreas = existingPrintAreas is { Count: > 0 }
+            ? existingPrintAreas.Where(a => !a.IsEmpty).ToList()
+            : columnAnalysis.Bounds.IsEmpty ? [] : [columnAnalysis.Bounds];
+        if (activeAreas.Count == 0)
         {
             return new A4PagePlan(PageOrientation.Portrait, 1, 0, 0, 0, PortraitUsableWidth, null, null);
         }
 
         var sheet = worksheetDoc.Root!;
-        var explicitWidths = ReadColumnWidths(sheet, bounds, cancellationToken);
-        var estimatedWidths = new double[explicitWidths.Length];
         var sheetFormat = sheet.Element(Ns + "sheetFormatPr");
         var defaultColWidth = (double?)sheetFormat?.Attribute("defaultColWidth");
         var validDefaultColWidth = defaultColWidth > 0 ? Math.Min(defaultColWidth.Value, 255) : (double?)null;
         var defaultHeight = (double?)sheetFormat?.Attribute("defaultRowHeight") ?? 15;
         var implicitHeight = (bool?)sheetFormat?.Attribute("zeroHeight") == true ? 0 : defaultHeight;
+
+        var maxAreaWidthPoints = 0d;
+        var totalHeightPoints = 0d;
+        foreach (var area in activeAreas)
+        {
+            var (areaWidth, areaHeight) = MeasureArea(sheet, area, sharedStrings, validDefaultColWidth, defaultHeight, implicitHeight, cancellationToken);
+            maxAreaWidthPoints = Math.Max(maxAreaWidthPoints, areaWidth);
+            totalHeightPoints += areaHeight;
+        }
+
+        var scaleWidth = Math.Max(maxAreaWidthPoints, 1);
+        var portraitRatio = PortraitUsableWidth / scaleWidth;
+        var portrait = portraitRatio >= ExcelFormattingRules.PortraitScaleThreshold;
+        var usableWidth = portrait ? PortraitUsableWidth : LandscapeUsableWidth;
+        var usableHeight = portrait ? PortraitUsableHeight : LandscapeUsableHeight;
+        var effectiveScale = Math.Min(1, usableWidth / scaleWidth);
+        var fitHeight = activeAreas.Count == 1
+            && totalHeightPoints * effectiveScale <= usableHeight * ExcelFormattingRules.SinglePageHeightTolerance
+            ? 1 : 0;
+
+        var bounds = columnAnalysis.Bounds.IsEmpty ? activeAreas[0] : columnAnalysis.Bounds;
+        var start = OpenXmlPackageHelper.IndexToColumnName(bounds.MinColumn);
+        var end = OpenXmlPackageHelper.IndexToColumnName(bounds.MaxColumn);
+        var prefix = OpenXmlPackageHelper.FormatSheetPrefix(sheetName);
+        return new A4PagePlan(portrait ? PageOrientation.Portrait : PageOrientation.Landscape, 1, fitHeight,
+            maxAreaWidthPoints, totalHeightPoints, portraitRatio,
+            FormattableString.Invariant($"{prefix}!${start}${bounds.MinRow}:${end}${bounds.MaxRow}"),
+            columnAnalysis.HeaderEndRow > 0 ? FormattableString.Invariant($"{prefix}!$1:${columnAnalysis.HeaderEndRow}") : null);
+    }
+
+    private static (double WidthPoints, double HeightPoints) MeasureArea(
+        XElement sheet, SheetBounds bounds, IReadOnlyList<string> sharedStrings,
+        double? validDefaultColWidth, double defaultHeight, double implicitHeight, CancellationToken cancellationToken)
+    {
+        var explicitWidths = ReadColumnWidths(sheet, bounds, cancellationToken);
+        var estimatedWidths = new double[explicitWidths.Length];
         var height = (bounds.MaxRow - bounds.MinRow + 1) * implicitHeight;
         var rowIndex = 0;
         foreach (var row in sheet.Element(Ns + "sheetData")?.Elements(Ns + "row") ?? [])
@@ -81,21 +122,7 @@ public sealed class A4PageLayoutAnalyzer
             widthInCharacters += explicitWidths[column] ?? validDefaultColWidth ?? Math.Max(estimatedWidths[column], 9);
         }
 
-        var contentWidth = widthInCharacters * 5.6;
-        var scaleWidth = Math.Max(contentWidth, 1);
-        var portraitRatio = PortraitUsableWidth / scaleWidth;
-        var portrait = portraitRatio >= ExcelFormattingRules.PortraitScaleThreshold;
-        var usableWidth = portrait ? PortraitUsableWidth : LandscapeUsableWidth;
-        var usableHeight = portrait ? PortraitUsableHeight : LandscapeUsableHeight;
-        var effectiveScale = Math.Min(1, usableWidth / scaleWidth);
-        var fitHeight = height * effectiveScale <= usableHeight * ExcelFormattingRules.SinglePageHeightTolerance ? 1 : 0;
-
-        var start = OpenXmlPackageHelper.IndexToColumnName(bounds.MinColumn);
-        var end = OpenXmlPackageHelper.IndexToColumnName(bounds.MaxColumn);
-        var prefix = OpenXmlPackageHelper.FormatSheetPrefix(sheetName);
-        return new A4PagePlan(portrait ? PageOrientation.Portrait : PageOrientation.Landscape, 1, fitHeight,
-            contentWidth, height, portraitRatio, FormattableString.Invariant($"{prefix}!${start}${bounds.MinRow}:${end}${bounds.MaxRow}"),
-            columnAnalysis.HeaderEndRow > 0 ? FormattableString.Invariant($"{prefix}!$1:${columnAnalysis.HeaderEndRow}") : null);
+        return (widthInCharacters * 5.6, height);
     }
 
     private static double?[] ReadColumnWidths(XElement sheet, SheetBounds bounds, CancellationToken cancellationToken)

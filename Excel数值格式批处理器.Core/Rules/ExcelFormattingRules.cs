@@ -44,6 +44,11 @@ public static class ExcelFormattingRules
         """(?:\\|_|\*).|"[^"]*"|\[[^\]]*\]|(?<pct>%)""",
         RegexOptions.CultureInvariant);
 
+    // 匹配带引号的文字百分号、反斜杠转义百分号或全角百分号（均不触发 Excel 乘以 100）。
+    private static readonly Regex LiteralPercentToken = new(
+        """(?<lit>"[^"]*[%％][^"]*"|\\%|％)""",
+        RegexOptions.CultureInvariant);
+
     public static string GetTargetNumberFormat() => "#,##0.00;-#,##0.00";
     public static string GetTargetPercentageFormat() => "0.00%";
     public static string GetTargetChineseFontName() => "宋体";
@@ -79,12 +84,12 @@ public static class ExcelFormattingRules
 
     public static bool IsPercentageNumberFormat(string? numberFormat) =>
         !string.IsNullOrWhiteSpace(numberFormat)
+        && !HasLiteralPercentSign(numberFormat)
         && ScalingPercentToken.Matches(numberFormat).Any(match => match.Groups["pct"].Success);
 
     public static bool HasLiteralPercentSign(string? numberFormat) =>
         !string.IsNullOrWhiteSpace(numberFormat)
-        && numberFormat.Contains('%')
-        && !IsPercentageNumberFormat(numberFormat);
+        && LiteralPercentToken.IsMatch(numberFormat);
 
     public static bool IsDateNumberFormat(string? numberFormat) =>
         !string.IsNullOrWhiteSpace(numberFormat)

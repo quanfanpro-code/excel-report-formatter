@@ -240,7 +240,7 @@ public sealed class HeaderAndColumnAnalyzer
                             break;
                         }
 
-                        if (numericCells.Count >= 2 && !ArePlausibleHeaderYears(numericCells.Select(cell => cell.Number!.Value).ToList()))
+                        if (numericCells.Count >= 2 && !ArePlausibleGroupedHeaderYears(parents, numericCells))
                         {
                             break;
                         }
@@ -271,6 +271,39 @@ public sealed class HeaderAndColumnAnalyzer
         }
 
         return end;
+    }
+
+    private static bool ArePlausibleGroupedHeaderYears(List<SheetCell> parents, List<SheetCell> numericCells)
+    {
+        var grouped = new Dictionary<(int Start, int End), List<double>>();
+        var ungrouped = new List<double>();
+        foreach (var cell in numericCells.OrderBy(c => c.Column))
+        {
+            var mergedParent = parents.FirstOrDefault(p =>
+                p.LastColumn > p.Column && p.Column <= cell.Column && cell.LastColumn <= p.LastColumn);
+            if (mergedParent.Column > 0)
+            {
+                var key = (mergedParent.Column, mergedParent.LastColumn);
+                if (!grouped.TryGetValue(key, out var list))
+                {
+                    list = [];
+                    grouped.Add(key, list);
+                }
+
+                list.Add(cell.Number!.Value);
+            }
+            else
+            {
+                ungrouped.Add(cell.Number!.Value);
+            }
+        }
+
+        if (ungrouped.Count >= 2 && !ArePlausibleHeaderYears(ungrouped))
+        {
+            return false;
+        }
+
+        return grouped.Values.All(list => list.Count < 2 || ArePlausibleHeaderYears(list));
     }
 
     private static bool ArePlausibleHeaderYears(List<double> years)
